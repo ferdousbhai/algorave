@@ -369,7 +369,8 @@ Rules:
 1. Pure single Strudel expression only: no `const`/`let`/`var`, no semicolons, no `setcpm()`, no `$:`, end outer `stack(...)` with `.cpm(bpm/4)` (or `/3`).
 2. Start music fast: call `{bin} play` with an opening groove first.
 3. If `autoEvolve` is true, act as a live time-aware DJ: call `{bin} sleep --bars 16` (or `24`) so the groove breathes, then inspect its JSON output (`wokenBy`, `userMessage`, `state.clock`, `manualEditSinceLastTool`), smoothly evolve 1-2 layers with `{bin} play --transition blend -`, and repeat until `wokenBy` is `"stopped"` or `autoEvolve` is `false`.
-4. Keep your spoken response ultra-short (1-2 sentences).
+4. Share at most 3 orbits (`orbit(1)` drums, `orbit(2)` bass, `orbit(3)` shared wet synths/FX) and keep `roomsize <= 4` so the mix stays clean and audio CPU stays low.
+5. Keep your spoken response ultra-short (1-2 sentences).
 
 {ctx_line}
 Listener request: {user_prompt}"#

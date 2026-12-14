@@ -424,8 +424,14 @@ class AlgoraveEngine {
         }
       }
 
+      if (!shouldTransition) {
+        this.pruneOrbits(activeOrbitKeys(candidate));
+      }
       await this.repl.setPattern(candidate, true);
       if (op !== this.operationId) return { ok: false, error: "Cancelled" };
+      if (shouldTransition) {
+        this.pruneOrbits(activeOrbitKeys(candidate));
+      }
       this.activePattern = candidate;
       this.activeCode = code;
       this.playbackState = "playing";
@@ -460,6 +466,7 @@ class AlgoraveEngine {
     ++this.operationId;
     this.cancelWait();
     hush();
+    this.pruneOrbits(new Set());
     this.activePattern = null;
     this.playbackState = "stopped";
     this.lastError = null;
@@ -469,6 +476,32 @@ class AlgoraveEngine {
     this.stopTelemetry();
     this.stopWatchdog();
     this.emitState();
+  }
+
+  /** Disconnect unused Superdough orbits so ConvolverNode reverb threads never accumulate across long DJ sets. */
+  private pruneOrbits(keep: ReadonlySet<string>): void {
+    try {
+      const controller = getSuperdoughAudioController() as unknown as {
+        nodes?: Record<string, { disconnect?: () => void }>;
+        buses?: Record<string, { disconnect?: () => void }>;
+      };
+      if (controller?.nodes) {
+        for (const [key, orbit] of Object.entries(controller.nodes)) {
+          if (!keep.has(key)) {
+            orbit?.disconnect?.();
+            delete controller.nodes[key];
+          }
+        }
+      }
+      if (keep.size === 0 && controller?.buses) {
+        for (const [key, bus] of Object.entries(controller.buses)) {
+          bus?.disconnect?.();
+          delete controller.buses[key];
+        }
+      }
+    } catch {
+      // Controller not initialized yet.
+    }
   }
 
   setAmbient(levels: Partial<AmbientLevels>): void {
@@ -770,6 +803,24 @@ class AlgoraveEngine {
       reply(false, undefined, err instanceof Error ? err.message : String(err));
     }
   }
+}
+
+function activeOrbitKeys(pattern: StrudelPattern): Set<string> {
+  const keys = new Set<string>();
+  try {
+    for (const hap of pattern.queryArc(0, VALIDATION_CYCLES)) {
+      const val = hap.value;
+      if (val && typeof val === "object" && val.orbit !== undefined && val.orbit !== null) {
+        keys.add(String(val.orbit));
+      } else {
+        keys.add("0");
+      }
+    }
+  } catch {
+    // Keep all existing orbits if inspection fails.
+    return new Set(["0", "1", "2", "3", "4", "5", "6", "7"]);
+  }
+  return keys;
 }
 
 function sourceRangesFromHaps(haps: readonly StrudelHap[]): [number, number][] {

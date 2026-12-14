@@ -18,6 +18,7 @@ declare module "@strudel/core" {
           s?: number | string | null;
           bank?: number | string | null;
           gain?: number;
+          orbit?: number | string;
         };
   }
 
