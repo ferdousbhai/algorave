@@ -154,6 +154,13 @@
   border-radius: var(--om-radius-small);
 }
 
+.wake-chip {
+  border: 1px solid alpha(@om_accent, 0.5);
+  background-color: alpha(@om_accent, 0.14);
+  color: @om_accent;
+  font-weight: 600;
+}
+
 .layers-popover {
   padding: 10px 12px;
   min-width: 240px;

@@ -102,6 +102,120 @@ pub fn extract_bpm(code: &str) -> Option<u16> {
     None
 }
 
+/// Extract beats per bar (e.g. `3` for `.cpm(108/3)` waltz, `4` otherwise).
+pub fn extract_beats_per_bar(code: &str) -> u8 {
+    let Some(idx) = code.rfind(".cpm(") else { return 4 };
+    let rest = &code[idx + 5..];
+    let Some(end) = rest.find(')') else { return 4 };
+    let expr = rest[..end].trim();
+    if let Some((_, den)) = expr.split_once('/')
+        && let Ok(d) = den.trim().parse::<f64>()
+        && d.is_finite()
+        && (2.0..=8.0).contains(&d)
+    {
+        return d.round() as u8;
+    }
+    4
+}
+
+/// Lastbook-style deterministic offline preset matcher: when no local model server is running,
+/// selects the best matching built-in verified preset for any prompt, vibe, or steering nudge
+/// without hitting any cloud API.
+pub fn match_offline_preset<'a>(query: &str, exclude_title: Option<&str>) -> &'a PresetPattern {
+    let patterns = &catalog().patterns;
+    let q = query.to_ascii_lowercase();
+    let tokens: Vec<&str> = q.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() >= 2).collect();
+
+    // Extract any explicit BPM number in the prompt (e.g. "132 bpm" or "165").
+    let target_bpm: Option<u16> = tokens.iter().filter_map(|t| t.parse::<u16>().ok()).find(|b| (60..=190).contains(b));
+
+    let wants_chill = q.contains("ambient")
+        || q.contains("calm")
+        || q.contains("chill")
+        || q.contains("breakdown")
+        || q.contains("drift")
+        || q.contains("piano");
+    let wants_hard = q.contains("drop")
+        || q.contains("acid")
+        || q.contains("rave")
+        || q.contains("peak")
+        || q.contains("warehouse")
+        || q.contains("techno")
+        || q.contains("build");
+    let wants_half = q.contains("half-time")
+        || q.contains("halftime")
+        || q.contains("slow")
+        || q.contains("dub")
+        || q.contains("lofi")
+        || q.contains("lo-fi");
+
+    let mut best_idx = 0usize;
+    let mut best_score = i32::MIN;
+
+    for (idx, p) in patterns.iter().enumerate() {
+        let mut score: i32 = 0;
+        let hay = format!("{} {} {}", p.id, p.title, p.mood).to_ascii_lowercase();
+
+        // Direct token overlap with id / title / mood
+        for tok in &tokens {
+            if hay.contains(tok) {
+                score += 18;
+            }
+        }
+
+        // Rich musical synonym boosts
+        let boost_pairs: &[(&str, &[&str])] = &[
+            ("warehouse-4am", &["berlin", "warehouse", "techno", "909", "dark", "hypnotic", "4am", "club"]),
+            ("acid-basement", &["acid", "303", "squelch", "ladder", "rave", "tb", "peak", "drop"]),
+            ("amen-sunrise", &["jungle", "dnb", "drum", "bass", "amen", "break", "breaks", "liquid", "168", "165"]),
+            ("garage-skip", &["garage", "2step", "step", "ukg", "swing", "swung", "midnight", "organ"]),
+            ("moon-pool", &["house", "deep", "focus", "minimal", "coding", "flow", "steady"]),
+            ("dub-signal-garden", &["dub", "echo", "delay", "tape", "reggae", "chord", "707"]),
+            ("euclid-circuit", &["euclid", "euclidean", "idm", "polyrhythm", "polyrhythmic", "glitch", "808"]),
+            ("lagos-rooftop", &["afro", "afrobeat", "lagos", "perc", "rooftop", "tribal", "warm"]),
+            ("tokyo-arcade", &["arcade", "chiptune", "chip", "8bit", "tokyo", "fm", "game", "retro", "joyful"]),
+            ("neon-boulevard", &["synthwave", "synth", "neon", "80s", "linndrum", "retro", "drive"]),
+            ("boom-bap-dust", &["lofi", "lo", "fi", "boom", "bap", "hiphop", "hip", "sp12", "dust", "rain", "vinyl"]),
+            ("left-hand-waltz", &["waltz", "classical", "3/4", "solo"]),
+            ("ambient-drift-keys", &["ambient", "drumless", "sleep", "serene", "meditation", "calm", "soft"]),
+        ];
+        for (pid, words) in boost_pairs {
+            if p.id == *pid {
+                for w in *words {
+                    if q.contains(w) {
+                        score += 14;
+                    }
+                }
+            }
+        }
+
+        if let Some(tb) = target_bpm {
+            let diff = p.bpm.abs_diff(tb) as i32;
+            score += (30 - diff / 2).max(0);
+        }
+        if wants_chill && p.bpm <= 115 {
+            score += 8;
+        }
+        if wants_hard && p.bpm >= 128 {
+            score += 8;
+        }
+        if wants_half && p.bpm <= 110 {
+            score += 8;
+        }
+
+        if exclude_title.is_some_and(|ex| ex.eq_ignore_ascii_case(&p.title)) {
+            score -= 40;
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+
+    &patterns[best_idx]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +238,16 @@ mod tests {
         assert_eq!(extract_bpm("stack(s(\"piano\")).cpm(108/3)"), Some(108));
         assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(30)"), Some(120));
         assert_eq!(extract_bpm("s(\"bd*4\")"), None);
+        assert_eq!(extract_beats_per_bar("stack(s(\"piano\")).cpm(108/3)"), 3);
+        assert_eq!(extract_beats_per_bar("stack(s(\"bd\")).cpm(132/4)"), 4);
+    }
+
+    #[test]
+    fn offline_matcher_picks_relevant_preset_and_avoids_repeating_current() {
+        assert_eq!(match_offline_preset("squelching 303 acid rave", None).id, "acid-basement");
+        assert_eq!(match_offline_preset("168 bpm liquid jungle amen breaks", None).id, "amen-sunrise");
+        assert_eq!(match_offline_preset("calm drumless ambient piano", None).id, "ambient-drift-keys");
+        let next = match_offline_preset("evolve the groove", Some("Warehouse 4AM"));
+        assert_ne!(next.title, "Warehouse 4AM");
     }
 }

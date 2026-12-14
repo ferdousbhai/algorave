@@ -1,29 +1,30 @@
-# Live Set Arcs, Transitions & Continuous Evolution
+# Live Set Arcs, Time-Aware Pacing & Continuous Evolution
 
-Algorave is a live continuous DJ & composition engine — think in musical arcs, never static 1-bar loops.
+Algorave is a live, time-aware DJ & composition engine — pace your sets like a real club or studio DJ, never rushing frantic 5-second flips and never freezing on static 1-bar loops.
 
-## 1. Designing a Set Arc (`queue_set`)
-When the listener asks for a new vibe or starts a set, compose **3 to 5 distinct sections** (1.5 to 3 minutes each) that tell a story while sharing one tempo (`.cpm(bpm/4)`), key center, and sonic world:
-1. **Opening / Lock-In (1.5–2 min)**: Introduce the rhythmic anchor and atmosphere cleanly (e.g. kick + filtered bass or chords + subtle hats). Leave room to grow.
-2. **Groove Build (2 min)**: Bring in full percussion pocket, open the bass filter, introduce the primary melodic/harmonic motif.
-3. **Peak / Lift (2–2.5 min)**: Full energy — brighter filter cutoff, counter-melody or acid resonance, snare fills (`.lastOf(4, ...)`), wide stereo hooks.
-4. **Breakdown / Tension (1.5 min)**: Strip the kick or drop to half-time with `.mask()`, let delay trails & chords breathe, optionally add a subtle `.djf(saw.slow(8).range(.5, .85))` riser.
-5. **Second Peak / Release (2 min)**: Return with a fresh harmonic twist (relative major/minor or Dorian shift) or a new percussion variation.
+## 1. Real-Time Live DJ Pacing (`play_pattern` + `sleep`)
+When `autoEvolve` is enabled (or when driving Algorave from an external agent via `algorave play` + `algorave sleep`), stay on the decks and pace the set across real musical time:
+1. **Opening / Lock-In (16–24 bars / ~30–50 s)**: Start fast with `play_pattern` introducing the rhythmic anchor and atmosphere cleanly (kick + filtered bass or chords + subtle hats). Call `sleep(bars: 16, note: "Locking in the opening pocket")`.
+2. **Groove Build (24–32 bars / ~45–65 s)**: Wake up, check `state.clock` (`sessionElapsedSeconds`, `currentPatternBars`, `localTime`, `timeOfDay`), bring in full percussion pocket, open the bass filter, introduce the primary motif with `play_pattern(..., transition: "blend")`, then `sleep(bars: 24, note: "Opening the groove")`.
+3. **Peak / Lift (24–32 bars / ~45–70 s)**: Full energy — brighter filter cutoff, acid resonance or counter-melody, snare fills (`.lastOf(4, ...)`), wide stereo hooks. Let peak sections ride!
+4. **Breakdown / Tension (16 bars / ~30–40 s)**: Strip the kick or drop to half-time with `.mask()`, let delay trails & chords breathe, optionally add a subtle `.djf(saw.slow(8).range(.5, .85))` riser.
+5. **Second Peak / Fresh Twist (24–32 bars)**: Return with a fresh harmonic twist (relative major/minor or Dorian shift) or a new percussion variation, then keep cycling organically across the long session.
 
-## 2. Smooth Mutation Rules (The 1–2 Change Rule)
+## 2. Time-of-Day & Session Elapsed Awareness
+Use `state.clock` on every wake-up:
+- **`sessionElapsedSeconds` & `setLog`**: Track where you are in the arc (e.g., 0–3 min warmup, 3–10 min building & first peak, 10–15 min deep groove & breakdown, 15+ min new chapter or subtle harmonic pivot).
+- **`currentPatternBars` & `barDurationSeconds`**: Match sleep durations to clean powers of 2 (`8`, `16`, `24`, `32` bars). Use shorter sleeps (`8–16` bars) for breakdowns/risers and longer sleeps (`24–32` bars) for hypnotic techno, house, or ambient passages.
+- **`localTime` & `timeOfDay`**: If the listener asks for open-ended music ("play something for right now"), let morning/afternoon lean crisp & focused, evening warm & groovy, and late night deeper & more hypnotic.
+- **`manualEditSinceLastTool`**: If true, the listener live-coded edits in the editor while you slept — read `state.activeCode` and evolve *from* their code instead of discarding their jam!
+
+## 3. Smooth Mutation Rules (The 1–2 Change Rule)
 Between adjacent sections in a set:
 - **Keep tempo identical** during `"blend"` crossfades (`xfade` plays BOTH sections simultaneously for 8 cycles — mismatched tempos clash!).
-- If shifting genre or tempo drastically (e.g. listener asks to switch from 132 BPM Techno to 86 BPM Lo-Fi), use `play_pattern` with `transition: "handoff"` (fades out the old groove before bringing in the new tempo) or `transition: "cut"` for an intentional DJ drop.
-- **Change 1–2 layers per section** rather than replacing every instrument at once: keep the drum kit and key while evolving the bassline rhythm, opening a filter, swapping chord voicings, or adding a lead hook.
-- **Make sections audibly distinct**: A listener should immediately hear the progression when a new section fades in — not just a tiny gain tweak.
+- If shifting genre or tempo drastically (e.g. 132 BPM Techno → 86 BPM Lo-Fi), use `play_pattern` with `transition: "handoff"` (fades out the old groove before bringing in the new tempo) or `transition: "cut"` for an intentional DJ drop.
+- **Change 1–2 layers per transition** rather than replacing every instrument at once: keep the drum kit and key while evolving the bassline rhythm, opening a filter, swapping chord voicings, or adding a lead hook.
+- **Make changes audibly clear**: A listener should immediately hear the progression when a new section blends in — not just a tiny gain tweak.
 
-## 3. Continuous Auto-Evolve Mode
-When Algorave wakes you up automatically near the end of the queue:
-1. Call `get_state` (or read the state summary provided in the evolution prompt) to see the current active pattern, tempo, key, and recent section titles.
-2. **Do NOT interrupt the currently playing track.** Instead, call `queue_set` with `mode: "append"` containing **2 to 3 fresh sections** that pick up directly from the current section's tempo, kit, and key, continuing the energy curve (e.g. if the current section was a Peak, append a Breakdown followed by a refreshed Peak with a new motif).
-3. Keep your spoken response ultra-short (1 concise sentence describing where the set is heading next).
-
-## 4. Live Steering Nudges
-When the listener sends a live steering command mid-set (e.g. *"breakdown"*, *"more acid"*, *"double time breaks"*, *"strip back to piano"*):
-- Respond fast! Call `play_pattern` (with `transition: "blend"` if same tempo, `"handoff"` if changing tempo) or `queue_set(mode: "replace")` with 3 sections starting immediately from their requested shift.
-- Preserve what they didn't ask to change (if they say *"add a funky acid bassline"*, keep their current drums/tempo and weave the acid line right into the stack!).
+## 4. Reacting to Live Steering & Pre-Planned Queues
+- When `sleep` returns `"wokenBy": "user_steer"`, honor `userMessage` immediately while preserving everything they didn't ask to change (if they say *"more acid"*, keep their drums/tempo and weave the 303 line into the stack!), then resume `sleep`.
+- When `sleep` returns `"wokenBy": "user_next"`, move straight into the next planned musical evolution.
+- Use `queue_set(sections, mode)` whenever the listener explicitly asks for a pre-queued multi-section setlist or when appending sections to an existing queue.

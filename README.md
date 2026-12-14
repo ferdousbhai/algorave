@@ -6,10 +6,31 @@ Native [Omarchy](https://omarchy.org) live-coding music studio built with Rust, 
 
 - **Native Omarchy window**: Plain GTK 4 with `omui` (zero libadwaita). Live-follows Omarchy themes (`colors.toml`, light and dark), Hyprland `decoration:rounding`, and Omarchy's language settings.
 - **Zero-friction Strudel Web Audio**: Embedded Strudel 1.3 + Superdough 1.4 audio engine running over a local `algorave://app/` scheme with no open ports and no browser autoplay click gate. Commit-pinned sample manifests are bundled offline, and audio samples cache atomically to `~/.cache/algorave/samples/`.
-- **Continuous local AI DJ**: Connects to your local OpenAI-compatible model using the same discovery order as Ghost and Lastbook (`ALGORAVE_LLM_URL` -> `omarchy-local-ai` -> `LLAMA_BASE_URL` -> `http://127.0.0.1:9931` Inkling 2 Mini -> `http://127.0.0.1:8080`), with zero cloud calls.
-- **Minimalist tools + built-in Strudel skills**: The DJ uses five lean tools (`read_skill`, `get_state`, `play_pattern`, `queue_set`, `stop`) backed by four embedded Strudel & Algorave guides (`vocabulary`, `composition`, `genres`, `transitions`) plus real-engine sound-registry auditing so unknown sound names are caught and repaired before playback.
-- **Auto-Evolve continuous sets**: Pick one of the curated **Vibes**, type a prompt, or press **Riff** on any preset. Before a queued set ends, Algorave automatically asks the local DJ to append fresh continuation sections and blends them smoothly on cycle boundaries.
+- **Time-aware local AI DJ**: Connects to your local OpenAI-compatible model using the same discovery order as Ghost and Lastbook (`ALGORAVE_LLM_URL` -> `omarchy-local-ai` -> `LLAMA_BASE_URL` -> `http://127.0.0.1:9931` Inkling 2 Mini -> `http://127.0.0.1:8080`), with zero cloud calls.
+- **Minimalist tools + built-in Strudel skills**: The DJ uses six lean tools (`read_skill`, `get_state`, `play_pattern`, `sleep`, `queue_set`, `stop`) backed by four embedded Strudel & Algorave guides (`vocabulary`, `composition`, `genres`, `transitions`) plus real-engine sound-registry auditing so unknown sound names are caught and repaired before playback.
+- **Live time-aware DJ sessions**: Every state snapshot carries local wall-clock time, time-of-day, session elapsed time, bars played, and recent set timeline. The DJ plays a pattern, lets it breathe with `sleep(bars | seconds)` (showing a live countdown and **Next now** wake button), reacts immediately when you steer or nudge mid-sleep, and crossfades smoothly across a long session.
+- **No local model? Use presets offline OR your own coding agent**: Matches Lastbook's pattern — when no local model server is running, prompts and vibes calmly play matching curated presets offline, and any coding-agent harness (Antigravity, Claude Code, Codex, Ghost, OpenCode, Pi) can DJ live through the `algorave` JSON CLI and built-in skill (`algorave skill install`).
 - **Live visuals and controls**: Native Cairo oscilloscope + mirrored FFT spectrum visualizer, live beat-synchronized token highlighting in the Strudel editor, one-click steering nudges (`Evolve`, `Build Up`, `Drop`, `Breakdown`, `More Acid`, `Half-Time`, `Ambient Out`), zero-sample Rain/Brown/Pink/White ambient noise layers, and local pattern library + `.strudel` export.
+
+## CLI & Agent Skill (External Harness)
+
+Install the built-in skill into `~/.agents/skills/algorave` (and link it for Claude Code / Codex):
+
+```sh
+algorave skill install
+```
+
+Drive a running Algorave studio window from any script or coding agent over its private Unix socket (`$XDG_RUNTIME_DIR/algorave/control.sock`):
+
+```sh
+algorave status                                         # window + local model status
+algorave state                                          # active code, BPM, local clock, elapsed time, bars, setLog
+algorave guide genres                                   # read built-in Strudel craft guides (offline)
+algorave presets                                        # list curated vibes & presets as JSON (offline)
+algorave play --title "Opening" --transition cut 'CODE' # validate & play/crossfade (or stdin via -)
+algorave sleep --bars 16 --note "Locking in the groove" # real-time wait; wakes early on listener steer/skip
+algorave stop                                           # silence playback and clear queue
+```
 
 ## Build & Install
 

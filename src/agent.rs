@@ -10,14 +10,205 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-const MAX_TOOL_ROUNDS: usize = 10;
+const MAX_ROUNDS_WITHOUT_SLEEP: usize = 10;
 const ROUND_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_ERROR_BODY: usize = 16 * 1024;
 const MAX_SECTIONS_PER_SET: usize = 8;
+pub const MIN_SLEEP_SECS: f64 = 4.0;
+pub const MAX_SLEEP_SECS: f64 = 180.0;
+pub const DEFAULT_SLEEP_BARS: u32 = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WakeReason {
+    Elapsed,
+    UserNext,
+    UserSteer(String),
+    AutoEvolveDisabled,
+    Stopped,
+}
+
+impl WakeReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Elapsed => "elapsed",
+            Self::UserNext => "user_next",
+            Self::UserSteer(_) => "user_steer",
+            Self::AutoEvolveDisabled => "auto_evolve_disabled",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+#[derive(Default)]
+struct ControlInner {
+    wake_reason: Option<WakeReason>,
+    steer_message: Option<String>,
+}
+
+/// Shared synchronization handle for an active live DJ session (local model OR external CLI `sleep`).
+/// Supports instant cancellation, early "Next now" wake-up, and live steering while sleeping.
+pub struct SessionControl {
+    abort: AtomicBool,
+    sleeping: AtomicBool,
+    sleep_scale: f64,
+    inner: Mutex<ControlInner>,
+    cvar: Condvar,
+}
+
+impl SessionControl {
+    pub fn new() -> Arc<Self> {
+        let sleep_scale = std::env::var("ALGORAVE_SLEEP_SCALE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(if cfg!(feature = "qa") { 0.02 } else { 1.0 });
+        Self::with_sleep_scale(sleep_scale)
+    }
+
+    pub fn with_sleep_scale(sleep_scale: f64) -> Arc<Self> {
+        Arc::new(Self {
+            abort: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            sleep_scale: sleep_scale.clamp(0.0005, 10.0),
+            inner: Mutex::new(ControlInner::default()),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.abort.load(Ordering::Relaxed)
+    }
+
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::Relaxed)
+    }
+
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.wake_reason = Some(WakeReason::Stopped);
+        }
+        self.cvar.notify_all();
+    }
+
+    pub fn wake(&self, reason: WakeReason) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.wake_reason = Some(reason);
+        }
+        self.cvar.notify_all();
+    }
+
+    pub fn steer(&self, message: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.steer_message = Some(message.into());
+        }
+        self.cvar.notify_all();
+    }
+
+    /// Sleep for `logical_secs` (scaled by `sleep_scale` for tests/QA), emitting countdown ticks
+    /// once per second and waking immediately on `abort`, `wake`, or `steer`.
+    pub fn wait_for(&self, logical_secs: f64, mut on_tick: impl FnMut(u64)) -> (f64, WakeReason) {
+        struct SleepFlag<'a>(&'a AtomicBool);
+        impl Drop for SleepFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Relaxed);
+            }
+        }
+
+        let clamped = logical_secs.clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
+        let scaled = (clamped * self.sleep_scale).max(0.02);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs_f64(scaled);
+
+        self.sleeping.store(true, Ordering::Relaxed);
+        let _guard = SleepFlag(&self.sleeping);
+
+        let mut last_tick_rem: Option<u64> = None;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+        loop {
+            if self.abort.load(Ordering::Relaxed) {
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                return (elapsed, WakeReason::Stopped);
+            }
+            if let Some(msg) = guard.steer_message.take() {
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                return (elapsed, WakeReason::UserSteer(msg));
+            }
+            if let Some(reason) = guard.wake_reason.take() {
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                return (elapsed, reason);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                return (clamped, WakeReason::Elapsed);
+            }
+
+            let rem_real = deadline.saturating_duration_since(now);
+            let rem_logical = (rem_real.as_secs_f64() / self.sleep_scale).ceil() as u64;
+            if last_tick_rem != Some(rem_logical) {
+                last_tick_rem = Some(rem_logical);
+                drop(guard);
+                on_tick(rem_logical);
+                guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+
+            let step = rem_real.min(Duration::from_millis(250));
+            let (g, _) = self.cvar.wait_timeout(guard, step).unwrap_or_else(|e| e.into_inner());
+            guard = g;
+        }
+    }
+}
+
+/// Returns `(HH:MM, time_of_day_label)` in the user's local timezone.
+pub fn local_clock_info() -> (String, &'static str) {
+    if let Ok(now) = gtk::glib::DateTime::now_local() {
+        let hour = now.hour();
+        let label = match hour {
+            0..=4 => "late night",
+            5..=7 => "early morning",
+            8..=11 => "morning",
+            12..=16 => "afternoon",
+            17..=20 => "evening",
+            _ => "night",
+        };
+        let hhmm = now.format("%H:%M").map(|s| s.to_string()).unwrap_or_else(|_| format!("{hour:02}:00"));
+        (hhmm, label)
+    } else {
+        ("00:00".to_string(), "night")
+    }
+}
+
+/// Computes requested wait duration (in seconds) and optional bar count from tool/CLI args and live state.
+pub fn resolve_sleep_duration(bars: Option<u32>, seconds: Option<f64>, state: &Value) -> (f64, Option<u32>) {
+    let bpm = state.get("bpm").and_then(Value::as_f64).filter(|b| *b >= 40.0 && *b <= 260.0).unwrap_or(120.0);
+    let beats_per_bar = state
+        .get("clock")
+        .and_then(|c| c.get("beatsPerBar"))
+        .and_then(Value::as_f64)
+        .filter(|b| *b >= 2.0 && *b <= 8.0)
+        .unwrap_or(4.0);
+    let bar_secs = (60.0 / bpm) * beats_per_bar;
+
+    if let Some(raw_bars) = bars {
+        let clamped_bars = raw_bars.clamp(2, 64);
+        let secs = (clamped_bars as f64 * bar_secs).clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
+        return (secs, Some(clamped_bars));
+    }
+    if let Some(raw_secs) = seconds.filter(|s| s.is_finite()) {
+        let secs = raw_secs.clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
+        let est_bars = ((secs / bar_secs).round() as u32).max(1);
+        return (secs, Some(est_bars));
+    }
+    let secs = (DEFAULT_SLEEP_BARS as f64 * bar_secs).clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
+    (secs, Some(DEFAULT_SLEEP_BARS))
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetSectionSpec {
@@ -64,6 +255,10 @@ pub enum AgentEvent {
     TextDelta(String),
     ToolStart { summary: String },
     ToolEnd { ok: bool, summary: String },
+    SleepTick { remaining_secs: u64, bars: Option<u32>, note: String },
+    SleepDone,
+    HistoryUpdate(Vec<Value>),
+    ModelUnavailable(String),
     Done { reply: String, model: String, history: Vec<Value> },
     Aborted,
     Error(String),
@@ -83,7 +278,7 @@ pub trait ToolExecutor: Send + Sync {
     fn stop(&self) -> Result<String, String>;
 }
 
-/// Minimalist 5-tool schema declared to the local model.
+/// Minimalist 6-tool schema declared to the local model.
 pub fn dj_tools() -> Value {
     json!([
         {
@@ -107,7 +302,7 @@ pub fn dj_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "get_state",
-                "description": "Inspect active pattern code, title, BPM, playback state, queue, and recent section history.",
+                "description": "Inspect active pattern code, title, BPM, playback state, local wall clock, session elapsed time, bars played, queue, and set timeline.",
                 "parameters": {
                     "type": "object",
                     "properties": {},
@@ -135,8 +330,24 @@ pub fn dj_tools() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "sleep",
+                "description": "Let the active pattern breathe in real musical time before your next transition. Wakes early if the listener steers or skips, returning fresh clock/elapsed/bars state.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "bars": { "type": "integer", "description": "Musical bars to wait (4-64, e.g. 16 or 24), converted via active BPM." },
+                        "seconds": { "type": "number", "description": "Explicit seconds to wait (4-180) when not specifying bars." },
+                        "note": { "type": "string", "description": "Short live cue shown on the studio countdown (e.g. 'Letting the 909 pocket settle')." }
+                    },
+                    "required": []
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "queue_set",
-                "description": "Validate all sections and queue an evolving multi-section set (mode: replace or append).",
+                "description": "Validate all sections and queue a pre-planned multi-section set (mode: replace or append).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -173,16 +384,16 @@ pub fn dj_tools() -> Value {
     ])
 }
 
-/// Run one complete local DJ turn (user prompt or automatic continuous evolution).
+/// Run one local DJ session (single prompt or continuous live `play_pattern -> sleep -> play_pattern` loop).
 pub fn run_turn(
     locator: &ModelLocator,
     history: Vec<Value>,
     user_prompt: &str,
     executor: &dyn ToolExecutor,
-    abort: &Arc<AtomicBool>,
+    control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) {
-    if abort.load(Ordering::Relaxed) {
+    if control.is_aborted() {
         on_event(AgentEvent::Aborted);
         return;
     }
@@ -191,20 +402,20 @@ pub fn run_turn(
     let (model, _hold) = match locator.acquire(&mut |msg| on_event(AgentEvent::Status(msg.to_string()))) {
         Ok(acquired) => acquired,
         Err(err) => {
-            on_event(AgentEvent::Error(err));
+            on_event(AgentEvent::ModelUnavailable(err));
             return;
         }
     };
 
-    if abort.load(Ordering::Relaxed) {
+    if control.is_aborted() {
         on_event(AgentEvent::Aborted);
         return;
     }
 
     on_event(AgentEvent::Status(format!("Composing on {}…", model.display_name)));
-    match run_loop(&model, history, user_prompt, executor, abort, on_event) {
+    match run_loop(&model, history, user_prompt, executor, control, on_event) {
         Ok((reply, updated_history)) => {
-            if abort.load(Ordering::Relaxed) {
+            if control.is_aborted() {
                 on_event(AgentEvent::Aborted);
             } else {
                 on_event(AgentEvent::Done { reply, model: model.display_name, history: updated_history });
@@ -236,26 +447,33 @@ fn run_loop(
     mut history: Vec<Value>,
     user_prompt: &str,
     executor: &dyn ToolExecutor,
-    abort: &Arc<AtomicBool>,
+    control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<(String, Vec<Value>), LoopError> {
     let budget = history_char_budget(model.context);
-    history.push(json!({ "role": "user", "content": user_prompt }));
-    trim_history(&mut history, budget);
+    let stamped = stamp_prompt_with_clock(user_prompt, executor);
+    history.push(json!({ "role": "user", "content": stamped }));
+    compact_session_history(&mut history, budget);
 
     let tools = dj_tools();
     let mut use_stream_options = true;
     let mut reasoning_effort: Option<&'static str> = model.is_inkling().then_some("low");
-    let mut final_reply = String::new();
+    let mut rounds_since_sleep: usize = 0;
 
-    for round in 1..=MAX_TOOL_ROUNDS {
-        if abort.load(Ordering::Relaxed) {
+    loop {
+        if control.is_aborted() {
             return Err(LoopError::Aborted);
         }
-        trim_history(&mut history, budget);
+        rounds_since_sleep += 1;
+        if rounds_since_sleep > MAX_ROUNDS_WITHOUT_SLEEP {
+            return Err(LoopError::Message(format!(
+                "Stopped after {MAX_ROUNDS_WITHOUT_SLEEP} tool rounds without playing or pacing."
+            )));
+        }
+        compact_session_history(&mut history, budget);
 
         let reply = loop {
-            match stream_round(model, &history, &tools, use_stream_options, reasoning_effort, abort, on_event) {
+            match stream_round(model, &history, &tools, use_stream_options, reasoning_effort, control, on_event) {
                 Ok(r) => break r,
                 Err(RoundErr::UnsupportedReasoningEffort) if reasoning_effort.is_some() => {
                     reasoning_effort = None;
@@ -271,12 +489,12 @@ fn run_loop(
             }
         };
 
-        if abort.load(Ordering::Relaxed) {
+        if control.is_aborted() {
             return Err(LoopError::Aborted);
         }
 
         if reply.tool_calls.is_empty() {
-            final_reply = reply.text.trim().to_string();
+            let final_reply = reply.text.trim().to_string();
             history.push(json!({ "role": "assistant", "content": final_reply }));
             return Ok((final_reply, history));
         }
@@ -309,22 +527,39 @@ fn run_loop(
             "tool_calls": wire_calls,
         }));
 
-        let rounds_left = MAX_TOOL_ROUNDS.saturating_sub(round);
+        let rounds_left = MAX_ROUNDS_WITHOUT_SLEEP.saturating_sub(rounds_since_sleep);
         let total = parsed_calls.len();
+        let mut paused_auto_evolve = false;
+
         for (idx, (call, args, parse_err)) in parsed_calls.into_iter().enumerate() {
-            if abort.load(Ordering::Relaxed) {
+            if control.is_aborted() {
                 return Err(LoopError::Aborted);
             }
             let start_summary = summarize_tool_call(&call.name, &args);
             on_event(AgentEvent::ToolStart { summary: start_summary });
-            let (ok, mut output, end_summary) = if let Some(err) = parse_err {
-                (false, err.clone(), err)
+            let (ok, mut output, end_summary, slept) = if let Some(err) = parse_err {
+                (false, err.clone(), err, false)
+            } else if call.name == "sleep" {
+                match execute_sleep_tool(&args, executor, control, on_event) {
+                    SleepOutcome::Completed { ok, output, summary, slept, stop_session } => {
+                        if stop_session {
+                            paused_auto_evolve = true;
+                        }
+                        (ok, output, summary, slept)
+                    }
+                    SleepOutcome::Aborted => return Err(LoopError::Aborted),
+                }
             } else {
-                execute_tool(&call.name, &args, executor)
+                let (ok, out, sum) = execute_tool(&call.name, &args, executor);
+                (ok, out, sum, false)
             };
-            if idx + 1 == total && rounds_left <= 2 {
+
+            if slept {
+                rounds_since_sleep = 0;
+            }
+            if idx + 1 == total && !slept && rounds_left <= 2 {
                 output.push_str(&format!(
-                    "\n[Rounds left: {rounds_left}. Play or queue valid music now and finish concisely.]"
+                    "\n[Rounds left in this cycle: {rounds_left}. Play valid music and call sleep() or finish concisely.]"
                 ));
             }
             on_event(AgentEvent::ToolEnd { ok, summary: end_summary });
@@ -333,13 +568,109 @@ fn run_loop(
                 "tool_call_id": call.id,
                 "content": output,
             }));
+            if call.name == "play_pattern" || call.name == "queue_set" || slept {
+                on_event(AgentEvent::HistoryUpdate(history.clone()));
+            }
+            if paused_auto_evolve {
+                return Ok(("Auto-Evolve paused — holding the current pattern.".to_string(), history));
+            }
         }
     }
+}
 
-    if !final_reply.is_empty() {
-        return Ok((final_reply, history));
+enum SleepOutcome {
+    Completed { ok: bool, output: String, summary: String, slept: bool, stop_session: bool },
+    Aborted,
+}
+
+fn execute_sleep_tool(
+    args: &Value,
+    executor: &dyn ToolExecutor,
+    control: &Arc<SessionControl>,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> SleepOutcome {
+    let pre_state = match executor.get_state() {
+        Ok(s) => s,
+        Err(err) => {
+            return SleepOutcome::Completed {
+                ok: false,
+                output: err.clone(),
+                summary: err,
+                slept: false,
+                stop_session: false,
+            };
+        }
+    };
+    if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
+        let msg = "Nothing is playing right now — call play_pattern first before calling sleep.".to_string();
+        return SleepOutcome::Completed {
+            ok: false,
+            output: msg.clone(),
+            summary: msg,
+            slept: false,
+            stop_session: false,
+        };
     }
-    Err(LoopError::Message(format!("Stopped after {MAX_TOOL_ROUNDS} tool rounds without finishing.")))
+
+    let req_bars = args.get("bars").and_then(Value::as_u64).map(|b| b as u32);
+    let req_secs = args.get("seconds").and_then(Value::as_f64);
+    let note = args.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
+
+    let (slept_secs, wake) = control.wait_for(target_secs, |remaining_secs| {
+        on_event(AgentEvent::SleepTick { remaining_secs, bars: resolved_bars, note: note.clone() });
+    });
+    on_event(AgentEvent::SleepDone);
+
+    if matches!(wake, WakeReason::Stopped) || control.is_aborted() {
+        return SleepOutcome::Aborted;
+    }
+
+    let post_state = executor.get_state().unwrap_or(pre_state);
+    let stop_session = matches!(wake, WakeReason::AutoEvolveDisabled);
+    let mut payload = json!({
+        "sleptSeconds": (slept_secs * 10.0).round() / 10.0,
+        "requestedSeconds": (target_secs * 10.0).round() / 10.0,
+        "bars": resolved_bars,
+        "wokenBy": wake.as_str(),
+        "state": post_state,
+    });
+    let summary = match &wake {
+        WakeReason::Elapsed => format!("Waited {:.0}s", slept_secs.round()),
+        WakeReason::UserNext => format!("Next requested after {:.0}s", slept_secs.round()),
+        WakeReason::UserSteer(msg) => {
+            payload["userMessage"] = json!(msg);
+            format!("Steered after {:.0}s", slept_secs.round())
+        }
+        WakeReason::AutoEvolveDisabled => "Auto-Evolve paused".to_string(),
+        WakeReason::Stopped => "Stopped".to_string(),
+    };
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    SleepOutcome::Completed { ok: true, output: text, summary, slept: true, stop_session }
+}
+
+fn stamp_prompt_with_clock(user_prompt: &str, executor: &dyn ToolExecutor) -> String {
+    let (hhmm, tod) = local_clock_info();
+    let Ok(st) = executor.get_state() else {
+        return format!("[Local time: {hhmm} ({tod})]\n{user_prompt}");
+    };
+    let playback = st.get("playbackState").and_then(Value::as_str).unwrap_or("stopped");
+    let auto_evolve = st.get("autoEvolve").and_then(Value::as_bool).unwrap_or(true);
+    let title = st.get("title").and_then(Value::as_str).unwrap_or("");
+    let bpm = st.get("bpm").and_then(Value::as_u64);
+    let elapsed = st.get("clock").and_then(|c| c.get("sessionElapsedSeconds")).and_then(Value::as_u64).unwrap_or(0);
+    let mut header = format!("[Local time: {hhmm} ({tod}) · playback: {playback}");
+    if !title.is_empty() && playback != "stopped" {
+        header.push_str(&format!(" \"{title}\""));
+    }
+    if let Some(b) = bpm {
+        header.push_str(&format!(" · {b} BPM"));
+    }
+    if elapsed > 0 {
+        header.push_str(&format!(" · set elapsed: {}m {:02}s", elapsed / 60, elapsed % 60));
+    }
+    header.push_str(&format!(" · autoEvolve: {auto_evolve}]"));
+    format!("{header}\n{user_prompt}")
 }
 
 fn execute_tool(name: &str, args: &Value, executor: &dyn ToolExecutor) -> (bool, String, String) {
@@ -444,6 +775,15 @@ fn summarize_tool_call(name: &str, args: &Value) -> String {
             let tr = args.get("transition").and_then(Value::as_str).unwrap_or("blend");
             format!("play_pattern(\"{title}\", {tr})")
         }
+        "sleep" => {
+            if let Some(bars) = args.get("bars").and_then(Value::as_u64) {
+                format!("sleep({bars} bars)")
+            } else if let Some(secs) = args.get("seconds").and_then(Value::as_f64) {
+                format!("sleep({:.0}s)", secs.round())
+            } else {
+                "sleep()".to_string()
+            }
+        }
         "queue_set" => {
             let count = args.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
             let mode = args.get("mode").and_then(Value::as_str).unwrap_or("replace");
@@ -478,10 +818,10 @@ fn stream_round(
     tools: &Value,
     include_stream_options: bool,
     reasoning_effort: Option<&str>,
-    abort: &Arc<AtomicBool>,
+    control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<RoundReply, RoundErr> {
-    if abort.load(Ordering::Relaxed) {
+    if control.is_aborted() {
         return Err(RoundErr::Aborted);
     }
 
@@ -520,7 +860,7 @@ fn stream_round(
     }
 
     let mut resp = req.send(&encoded[..]).map_err(|e| {
-        if abort.load(Ordering::Relaxed) {
+        if control.is_aborted() {
             RoundErr::Aborted
         } else {
             RoundErr::Other(format!("Could not reach local model at {endpoint}: {e}"))
@@ -560,12 +900,12 @@ fn stream_round(
     let mut splitter = ThinkSplitter::default();
 
     loop {
-        if abort.load(Ordering::Relaxed) {
+        if control.is_aborted() {
             return Err(RoundErr::Aborted);
         }
         line.clear();
         let read = reader.read_line(&mut line).map_err(|e| {
-            if abort.load(Ordering::Relaxed) {
+            if control.is_aborted() {
                 RoundErr::Aborted
             } else {
                 RoundErr::Other(format!("Local model stream interrupted: {e}"))
@@ -731,13 +1071,43 @@ fn history_char_budget(context_tokens: u64) -> usize {
     ctx.saturating_sub(system_tokens + reply_reserve).max(2_048).saturating_mul(3)
 }
 
-fn trim_history(history: &mut Vec<Value>, budget: usize) {
+/// Compacts long live DJ sessions so KV context stays lean across dozens of transitions:
+/// 1. Replaces older oversized `read_skill` / `sleep` tool outputs with compact stubs.
+/// 2. Drops oldest complete assistant/tool exchanges when total serialized size exceeds `budget`,
+///    always keeping the initial user vibe and the newest exchanges intact.
+fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
+    // Stub old oversized skill docs once newer tool turns have landed.
+    if history.len() > 6 {
+        let cutoff = history.len() - 6;
+        for msg in &mut history[..cutoff] {
+            if msg["role"] == "tool"
+                && let Some(content) = msg["content"].as_str()
+                && content.len() > 1200
+            {
+                let first_line = content.lines().next().unwrap_or("prior tool output").trim();
+                msg["content"] = json!(format!("[Compacted earlier tool output: {first_line}]"));
+            }
+        }
+    }
+
     let total_chars = |msgs: &[Value]| -> usize { msgs.iter().map(|m| m.to_string().len()).sum() };
-    while history.len() > 2 && total_chars(history) > budget {
+    while history.len() > 4 && total_chars(history) > budget {
+        // Prefer dropping at the next user boundary if multiple turns exist; otherwise drop the
+        // oldest assistant(tool_calls) + matching tool responses after index 0 (keeping initial prompt).
         if let Some(next_user) = history.iter().skip(1).position(|m| m["role"] == "user") {
             history.drain(..next_user + 1);
+        } else if history[1]["role"] == "assistant" {
+            let mut end = 2;
+            while end < history.len() && history[end]["role"] == "tool" {
+                end += 1;
+            }
+            if end < history.len() {
+                history.drain(1..end);
+            } else {
+                break;
+            }
         } else {
-            break;
+            history.remove(1);
         }
     }
 }
@@ -889,9 +1259,9 @@ mod tests {
             played: Mutex::new(Vec::new()),
             queued: Mutex::new(Vec::new()),
         };
-        let abort = Arc::new(AtomicBool::new(false));
+        let control = SessionControl::with_sleep_scale(0.005);
         let mut events = Vec::new();
-        run_turn(&loc, Vec::new(), "Play acid techno", &studio, &abort, &mut |ev| events.push(ev));
+        run_turn(&loc, Vec::new(), "Play acid techno", &studio, &control, &mut |ev| events.push(ev));
 
         assert_eq!(studio.played.lock().unwrap().as_slice(), &["note(\"c2\").s(\"sawtooth\")"]);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ThinkingDelta(t) if t.contains("Fixed typo"))));
@@ -900,14 +1270,190 @@ mod tests {
     }
 
     #[test]
+    fn live_dj_sleep_wakes_on_steer_and_evolves_pattern() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let control = SessionControl::with_sleep_scale(0.05);
+        let control_for_steer = control.clone();
+
+        let handle = std::thread::spawn(move || {
+            // 1. /v1/models
+            let req = server.recv().unwrap();
+            let models = json!({ "data": [{ "id": "qa-dj", "meta": { "n_ctx": 32768 } }] });
+            let _ = req.respond(
+                tiny_http::Response::from_string(models.to_string())
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
+            );
+
+            // 2. Round 1: play opening pattern
+            let req = server.recv().unwrap();
+            let sse1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Opening\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = req.respond(
+                tiny_http::Response::from_string(sse1)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            );
+
+            // 3. Round 2: sleep 16 bars (will be woken early by steer)
+            let req = server.recv().unwrap();
+            let sse2 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"sleep\",\"arguments\":\"{\\\"bars\\\":16,\\\"note\\\":\\\"Groove settling\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = req.respond(
+                tiny_http::Response::from_string(sse2)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            );
+
+            // 4. Round 3: inspect tool result (must carry user_steer & userMessage) and play evolved acid pattern
+            let mut req = server.recv().unwrap();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            assert!(body.contains("user_steer"), "sleep tool result should report user_steer: {body}");
+            assert!(body.contains("more acid now"), "sleep tool result should carry steer prompt: {body}");
+            let sse3 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c3\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\"), note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Acid Lift\\\",\\\"transition\\\":\\\"blend\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = req.respond(
+                tiny_http::Response::from_string(sse3)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            );
+
+            // 5. Round 4: wrap up
+            let req = server.recv().unwrap();
+            let sse4 = "data: {\"choices\":[{\"delta\":{\"content\":\"Dropped Acid Lift.\"}}]}\n\ndata: [DONE]\n\n";
+            let _ = req.respond(
+                tiny_http::Response::from_string(sse4)
+                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
+            );
+        });
+
+        struct PlayingStudio {
+            playing: AtomicBool,
+            played: Mutex<Vec<String>>,
+        }
+        impl ToolExecutor for PlayingStudio {
+            fn get_state(&self) -> Result<Value, String> {
+                Ok(json!({
+                    "playbackState": if self.playing.load(Ordering::Relaxed) { "playing" } else { "stopped" },
+                    "title": "Opening",
+                    "bpm": 132,
+                    "autoEvolve": true,
+                    "clock": { "beatsPerBar": 4, "sessionElapsedSeconds": 12 }
+                }))
+            }
+            fn play_pattern(
+                &self,
+                code: &str,
+                title: Option<&str>,
+                _: TransitionKind,
+                _: Option<u32>,
+            ) -> Result<String, String> {
+                self.playing.store(true, Ordering::Relaxed);
+                self.played.lock().unwrap().push(format!("{}: {code}", title.unwrap_or("")));
+                Ok(format!("Playing \"{}\".", title.unwrap_or("")))
+            }
+            fn queue_set(&self, _: Vec<SetSectionSpec>, _: QueueMode) -> Result<String, String> {
+                Ok("Queued.".into())
+            }
+            fn stop(&self) -> Result<String, String> {
+                Ok("Stopped.".into())
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
+            .with_explicit_url(format!("http://{addr}"));
+        let studio = PlayingStudio { playing: AtomicBool::new(false), played: Mutex::new(Vec::new()) };
+
+        let mut steered = false;
+        let mut saw_sleep_tick = false;
+        run_turn(&loc, Vec::new(), "Start warehouse techno", &studio, &control, &mut |ev| {
+            if let AgentEvent::SleepTick { bars, .. } = ev {
+                saw_sleep_tick = true;
+                assert_eq!(bars, Some(16));
+                if !steered {
+                    steered = true;
+                    control_for_steer.steer("more acid now");
+                }
+            }
+        });
+
+        assert!(saw_sleep_tick);
+        let played = studio.played.lock().unwrap();
+        assert_eq!(played.len(), 2);
+        assert!(played[0].starts_with("Opening:"));
+        assert!(played[1].starts_with("Acid Lift:"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn missing_local_model_emits_model_unavailable_event() {
+        let dir = TempDir::new().unwrap();
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/false".to_string());
+        let studio = FakeStudio {
+            reject_first_play: AtomicBool::new(false),
+            played: Mutex::new(Vec::new()),
+            queued: Mutex::new(Vec::new()),
+        };
+        let control = SessionControl::with_sleep_scale(0.01);
+        let mut unavailable = false;
+        run_turn(&loc, Vec::new(), "Play dub techno", &studio, &control, &mut |ev| {
+            if matches!(ev, AgentEvent::ModelUnavailable(_)) {
+                unavailable = true;
+            }
+        });
+        assert!(unavailable, "expected ModelUnavailable when no local model server is reachable");
+    }
+
+    #[test]
+    fn compact_session_history_shrinks_old_skills_and_preserves_initial_prompt() {
+        let mut history = vec![
+            json!({ "role": "user", "content": "Dark warehouse techno" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "read_skill", "arguments": "{\"topic\":\"genres\"}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": format!("# Genres\n{}", "x".repeat(4000)) }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "play_pattern", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "Playing 1" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c3", "type": "function", "function": { "name": "sleep", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "Slept 30s" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c4", "type": "function", "function": { "name": "play_pattern", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c4", "content": "Playing 2" }),
+        ];
+        compact_session_history(&mut history, 1200);
+        assert_eq!(history[0]["content"], "Dark warehouse techno");
+        let serialized_len: usize = history.iter().map(|m| m.to_string().len()).sum();
+        assert!(serialized_len <= 1200, "compacted history should fit budget (got {serialized_len})");
+    }
+
+    #[test]
     #[ignore = "live: queries running local model at 127.0.0.1:9931"]
     fn live_local_model_composes_valid_strudel_set() {
         struct CaptureStudio {
+            playing: AtomicBool,
             patterns: Mutex<Vec<(String, String)>>,
         }
         impl ToolExecutor for CaptureStudio {
             fn get_state(&self) -> Result<Value, String> {
-                Ok(json!({ "playbackState": "stopped", "title": "Warehouse 4AM", "bpm": 130 }))
+                let n = self.patterns.lock().unwrap().len();
+                Ok(json!({
+                    "playbackState": if self.playing.load(Ordering::Relaxed) { "playing" } else { "stopped" },
+                    "title": if n == 0 { "Warehouse 4AM" } else { "Active Section" },
+                    "bpm": 132,
+                    "autoEvolve": n < 2,
+                    "clock": {
+                        "localTime": "23:40",
+                        "timeOfDay": "night",
+                        "beatsPerBar": 4,
+                        "barDurationSeconds": 1.82,
+                        "sessionElapsedSeconds": n * 32,
+                        "currentPatternElapsedSeconds": if n > 0 { 32 } else { 0 },
+                        "currentPatternBars": if n > 0 { 16.0 } else { 0.0 },
+                        "transitionsPlayed": n,
+                    }
+                }))
             }
             fn play_pattern(
                 &self,
@@ -916,10 +1462,12 @@ mod tests {
                 _transition: TransitionKind,
                 _cycles: Option<u32>,
             ) -> Result<String, String> {
+                self.playing.store(true, Ordering::Relaxed);
                 self.patterns.lock().unwrap().push((title.unwrap_or("Untitled").into(), code.into()));
-                Ok("Playing.".into())
+                Ok(format!("Playing \"{}\".", title.unwrap_or("Untitled")))
             }
             fn queue_set(&self, sections: Vec<SetSectionSpec>, _mode: QueueMode) -> Result<String, String> {
+                self.playing.store(true, Ordering::Relaxed);
                 let mut g = self.patterns.lock().unwrap();
                 for s in &sections {
                     g.push((s.title.clone(), s.code.clone()));
@@ -932,18 +1480,29 @@ mod tests {
         }
 
         let loc = ModelLocator::from_env();
-        let studio = CaptureStudio { patterns: Mutex::new(Vec::new()) };
-        let abort = Arc::new(AtomicBool::new(false));
+        let studio = CaptureStudio { playing: AtomicBool::new(false), patterns: Mutex::new(Vec::new()) };
+        let control = SessionControl::with_sleep_scale(0.005);
+        let control_wake = control.clone();
         let mut tool_log = Vec::new();
         let mut final_reply = String::new();
+        let mut sleeps_seen = 0usize;
         run_turn(
             &loc,
             Vec::new(),
-            "Build a 3-section 132 BPM dark warehouse acid techno set.",
+            "DJ a 132 BPM dark warehouse acid techno session: play an opening pattern, sleep 16 bars, then blend into an evolved acid lift.",
             &studio,
-            &abort,
+            &control,
             &mut |ev| match ev {
                 AgentEvent::ToolStart { summary } => tool_log.push(summary),
+                AgentEvent::SleepDone => {
+                    sleeps_seen += 1;
+                    if sleeps_seen >= 2 {
+                        control_wake.wake(WakeReason::AutoEvolveDisabled);
+                    }
+                }
+                AgentEvent::SleepTick { .. } if sleeps_seen >= 1 && studio.patterns.lock().unwrap().len() >= 2 => {
+                    control_wake.wake(WakeReason::AutoEvolveDisabled);
+                }
                 AgentEvent::Done { reply, .. } => final_reply = reply,
                 AgentEvent::Error(e) => panic!("live agent error: {e}"),
                 _ => {}
@@ -951,10 +1510,12 @@ mod tests {
         );
         let pats = studio.patterns.lock().unwrap();
         eprintln!("Tools called: {tool_log:?}");
+        eprintln!("Sleeps completed: {sleeps_seen}");
         eprintln!("Reply: {final_reply}");
         for (title, code) in pats.iter() {
             eprintln!("--- {title} ---\n{code}\n");
         }
-        assert!(!pats.is_empty(), "live local model should have played or queued at least one pattern");
+        assert!(pats.len() >= 2, "live local model should play opening and evolved pattern (got {})", pats.len());
+        assert!(sleeps_seen >= 1, "live local model should pace with sleep() between transitions");
     }
 }

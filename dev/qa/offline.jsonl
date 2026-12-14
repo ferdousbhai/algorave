@@ -1,0 +1,7 @@
+{"do": "resize", "width": 1160, "height": 760}
+{"do": "wait", "role": "button", "name": "Offline · presets", "visible": true}
+{"do": "click", "role": "button", "name": "Acid 303 Basement"}
+{"do": "wait", "role": "label", "name": "LIVE", "visible": true}
+{"do": "click", "role": "button", "name": "Stop playback (Ctrl+.)"}
+{"do": "wait", "role": "label", "name": "STOPPED", "visible": true}
+{"do": "quit"}

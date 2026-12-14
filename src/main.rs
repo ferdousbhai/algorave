@@ -1,7 +1,9 @@
-//! Algorave — native Omarchy live-coding music studio over Strudel Web Audio
-//! and a continuous local AI DJ.
+//! Algorave — native Omarchy live-coding music studio over Strudel Web Audio,
+//! a time-aware local AI DJ, and a JSON CLI + skill for any coding agent harness.
 
 mod agent;
+mod cli;
+mod control;
 mod engine;
 mod model;
 mod presets;
@@ -17,11 +19,23 @@ const APP_NAME: &str = "algorave";
 const APP_TITLE: &str = "Algorave";
 
 fn main() -> gtk::glib::ExitCode {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("algorave {}", env!("CARGO_PKG_VERSION"));
-        return gtk::glib::ExitCode::SUCCESS;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse_start(&args) {
+        cli::Start::Window => {}
+        cli::Start::Help => {
+            println!("{}", cli::HELP);
+            return gtk::glib::ExitCode::SUCCESS;
+        }
+        cli::Start::Version => {
+            println!("algorave {}", env!("CARGO_PKG_VERSION"));
+            return gtk::glib::ExitCode::SUCCESS;
+        }
+        cli::Start::Command(cmd_args) => {
+            std::process::exit(cli::run_command(&cmd_args));
+        }
     }
 
+    cli::ensure_skill();
     omui::i18n::register_all(&[("en", include_str!("i18n/en.json"))]);
 
     omui::application(APP_ID, APP_NAME, APP_TITLE, include_str!("style.css"), |app| {
@@ -31,7 +45,7 @@ fn main() -> gtk::glib::ExitCode {
         }
         let _studio = ui::Studio::build(app);
     })
-    .run()
+    .run_with_args::<&str>(&[])
 }
 
 #[cfg(test)]

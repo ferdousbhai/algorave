@@ -3,10 +3,16 @@
 pub mod editor;
 pub mod visualizer;
 
-use crate::agent::{AgentEvent, QueueMode, SetSectionSpec, ToolExecutor, TransitionKind, run_turn};
+use crate::agent::{
+    AgentEvent, QueueMode, SessionControl, SetSectionSpec, ToolExecutor, TransitionKind, WakeReason, local_clock_info,
+    resolve_sleep_duration, run_turn,
+};
+use crate::control::{ControlServer, socket_path};
 use crate::engine::{AudioEngine, EngineEvent, PlaybackState};
 use crate::model::{DiscoveredModel, ModelLocator};
-use crate::presets::{LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_bpm};
+use crate::presets::{
+    LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_beats_per_bar, extract_bpm, match_offline_preset,
+};
 use crate::skills::SKILLS;
 use crate::store::{SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
 use editor::PatternEditor;
@@ -19,13 +25,13 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use visualizer::Visualizer;
 
 const EVOLVE_LEAD_SECS: u64 = 40;
 const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
 const MAX_HISTORY_TITLES: usize = 12;
+const MAX_SET_LOG: usize = 12;
 
 /// Single source of truth for the shortcut overlay and README parity test.
 pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
@@ -70,18 +76,32 @@ type DeferredCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
 type EngineCallback = Rc<RefCell<Option<Box<dyn Fn(EngineEvent)>>>>;
 type SliderAction = Box<dyn Fn(&Rc<Studio>, f64)>;
 
+#[derive(Clone)]
+struct PlayedSectionRecord {
+    title: String,
+    bpm: u16,
+    started_at: Instant,
+    ended_at: Option<Instant>,
+}
+
 struct StudioState {
     playback: PlaybackState,
     active_code: String,
     active_title: String,
     current_vibe: String,
     queue: Option<ActiveQueue>,
+    session_started_at: Option<Instant>,
+    pattern_started_at: Option<Instant>,
+    set_log: Vec<PlayedSectionRecord>,
+    manual_edit_since_last_tool: bool,
     single_started_at: Option<Instant>,
     single_evolve_triggered: bool,
     recent_titles: Vec<String>,
     agent_history: Vec<Value>,
     agent_running: bool,
-    agent_abort: Option<Arc<AtomicBool>>,
+    agent_control: Option<Arc<SessionControl>>,
+    external_sleep_control: Option<Arc<SessionControl>>,
+    control_server: Option<ControlServer>,
     model: Option<DiscoveredModel>,
     model_error: Option<String>,
     library: Vec<SavedPattern>,
@@ -122,6 +142,7 @@ pub struct Studio {
     queue_timer_label: gtk::Label,
     dj_status_label: gtk::Label,
     dj_tools_box: gtk::Box,
+    next_change_btn: gtk::Button,
     dj_spinner: gtk::Spinner,
     prompt_entry: gtk::Entry,
     send_button: gtk::Button,
@@ -384,9 +405,14 @@ impl Studio {
             .build();
         omui::i18n::bind_label(&dj_status_label, "Pick a vibe, play a preset, or describe the set you want.");
         let dj_tools_box = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
+        let next_change_btn =
+            gtk::Button::builder().visible(false).css_classes(["flat", "nudge-chip", "wake-chip"]).build();
+        omui::i18n::bind_label(&next_change_btn, "Next now");
+        omui::i18n::bind_tooltip(&next_change_btn, "Wake the live DJ to transition now (Ctrl+E)");
         dj_feed_row.append(&dj_spinner);
         dj_feed_row.append(&dj_status_label);
         dj_feed_row.append(&dj_tools_box);
+        dj_feed_row.append(&next_change_btn);
 
         let nudges_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).build();
         let nudges_scroll = gtk::ScrolledWindow::builder()
@@ -462,12 +488,18 @@ impl Studio {
                 active_title: initial_title,
                 current_vibe: prefs.last_vibe.clone(),
                 queue: None,
+                session_started_at: None,
+                pattern_started_at: None,
+                set_log: Vec::new(),
+                manual_edit_since_last_tool: false,
                 single_started_at: None,
                 single_evolve_triggered: false,
                 recent_titles: Vec::new(),
                 agent_history: Vec::new(),
                 agent_running: false,
-                agent_abort: None,
+                agent_control: None,
+                external_sleep_control: None,
+                control_server: None,
                 model: None,
                 model_error: None,
                 library,
@@ -491,6 +523,7 @@ impl Studio {
             queue_timer_label,
             dj_status_label,
             dj_tools_box,
+            next_change_btn,
             dj_spinner,
             prompt_entry,
             send_button,
@@ -498,6 +531,9 @@ impl Studio {
         });
 
         let studio_key = register_studio(&studio);
+        if let Ok(srv) = start_control_server(studio_key) {
+            studio.state.borrow_mut().control_server = Some(srv);
+        }
 
         // Wire deferred engine & editor callbacks
         {
@@ -597,6 +633,14 @@ impl Studio {
         }
         {
             let weak = Rc::downgrade(&studio);
+            studio.next_change_btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.wake_dj_now();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
             studio.error_banner.connect_button_clicked(move || {
                 if let Some(s) = weak.upgrade() {
                     s.error_banner.set_revealed(false);
@@ -641,9 +685,17 @@ impl Studio {
             let weak = Rc::downgrade(&studio);
             studio.auto_evolve_switch.connect_state_set(move |_, active| {
                 if let Some(s) = weak.upgrade() {
-                    let mut st = s.state.borrow_mut();
-                    st.prefs.auto_evolve = active;
-                    let _ = s.store.save_prefs(&st.prefs);
+                    let wake_ctrl = {
+                        let mut st = s.state.borrow_mut();
+                        st.prefs.auto_evolve = active;
+                        let _ = s.store.save_prefs(&st.prefs);
+                        if !active { st.agent_control.clone() } else { None }
+                    };
+                    if let Some(ctrl) = wake_ctrl
+                        && ctrl.is_sleeping()
+                    {
+                        ctrl.wake(WakeReason::AutoEvolveDisabled);
+                    }
                 }
                 glib::Propagation::Proceed
             });
@@ -652,7 +704,7 @@ impl Studio {
             let weak = Rc::downgrade(&studio);
             studio.send_button.connect_clicked(move |_| {
                 if let Some(s) = weak.upgrade() {
-                    s.on_send_or_cancel();
+                    s.on_send_or_cancel(false);
                 }
             });
         }
@@ -660,7 +712,7 @@ impl Studio {
             let weak = Rc::downgrade(&studio);
             studio.prompt_entry.connect_activate(move |_| {
                 if let Some(s) = weak.upgrade() {
-                    s.on_send_or_cancel();
+                    s.on_send_or_cancel(true);
                 }
             });
         }
@@ -765,6 +817,10 @@ impl Studio {
             window.connect_close_request(move |_| {
                 if let Some(s) = weak.upgrade() {
                     s.cancel_agent();
+                    if let Some(ext) = s.state.borrow_mut().external_sleep_control.take() {
+                        ext.abort();
+                    }
+                    s.state.borrow_mut().control_server = None;
                     s.engine.stop();
                     let mut st = s.state.borrow_mut();
                     st.prefs.last_code = s.editor.text();
@@ -1102,12 +1158,18 @@ impl Studio {
                         omui::set_class(&s.model_button, "missing", false);
                     }
                     Err(err) => {
+                        let idle = !st.agent_running && st.external_sleep_control.is_none();
                         st.model = None;
                         st.model_error = Some(err);
                         drop(st);
-                        s.model_button.set_label(&omui::tr("No local model"));
+                        s.model_button.set_label(&omui::tr("Offline · presets"));
                         omui::set_class(&s.model_button, "ok", false);
                         omui::set_class(&s.model_button, "missing", true);
+                        if idle {
+                            s.dj_status_label.set_label(&omui::tr(
+                                "No local model running — prompts play matching presets. Run `omarchy models use` or `algorave skill install`.",
+                            ));
+                        }
                     }
                 }
             },
@@ -1202,7 +1264,7 @@ impl Studio {
             st.single_started_at = Some(Instant::now());
             st.single_evolve_triggered = false;
             st.followed_code = Some(code.to_string());
-            push_recent_title(&mut st.recent_titles, title);
+            record_section_started(&mut st, title, code, false);
         }
         self.refresh_queue_ui();
         self.refresh_bpm_badge();
@@ -1222,9 +1284,7 @@ impl Studio {
             st.single_started_at = Some(Instant::now());
             st.single_evolve_triggered = false;
             st.followed_code = Some(code.clone());
-            if !title.trim().is_empty() {
-                push_recent_title(&mut st.recent_titles, &title);
-            }
+            record_section_started(&mut st, &title, &code, true);
         }
         self.refresh_queue_ui();
         self.play_code_direct(&code, TransitionKind::Cut, None);
@@ -1243,12 +1303,21 @@ impl Studio {
 
     fn stop_playback(self: &Rc<Self>) {
         self.cancel_agent();
-        {
+        let ext = {
             let mut st = self.state.borrow_mut();
             st.queue = None;
+            st.session_started_at = None;
+            st.pattern_started_at = None;
+            st.set_log.clear();
+            st.manual_edit_since_last_tool = false;
             st.single_started_at = None;
             st.single_evolve_triggered = false;
+            st.external_sleep_control.take()
+        };
+        if let Some(ctrl) = ext {
+            ctrl.abort();
         }
+        self.next_change_btn.set_visible(false);
         self.engine.stop();
         self.refresh_queue_ui();
         self.refresh_transport_buttons();
@@ -1394,7 +1463,7 @@ impl Studio {
                 None
             };
             st.active_title = sec.title.clone();
-            push_recent_title(&mut st.recent_titles, &sec.title);
+            record_section_started(&mut st, &sec.title, &sec.code, false);
             sec
         };
 
@@ -1468,26 +1537,68 @@ impl Studio {
     }
 
     fn trigger_evolution_now(self: &Rc<Self>) {
-        let (title, vibe, bpm) = {
+        if self.wake_dj_now() {
+            return;
+        }
+        let (title, vibe, bpm, has_queue, has_model) = {
             let st = self.state.borrow();
             let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text())).unwrap_or(126);
-            (st.active_title.clone(), st.current_vibe.clone(), bpm)
+            (st.active_title.clone(), st.current_vibe.clone(), bpm, st.queue.is_some(), st.model.is_some())
         };
+        if !has_model {
+            let query = if vibe.trim().is_empty() { title } else { vibe };
+            self.play_offline_fallback(&query, true);
+            return;
+        }
         let vibe_hint = if vibe.trim().is_empty() { String::new() } else { format!(" (vibe: {vibe})") };
-        let prompt = format!(
-            "Auto-Evolve: we are playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() if needed, then call queue_set(mode: \"append\") with 2 or 3 fresh, audibly distinct continuation sections at {bpm} BPM that carry the set smoothly forward without interrupting the current track."
-        );
+        let prompt = if has_queue {
+            format!(
+                "Auto-Evolve: we are playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() if needed, then call queue_set(mode: \"append\") with 2 or 3 fresh, audibly distinct continuation sections at {bpm} BPM that carry the set smoothly forward without interrupting the current track."
+            )
+        } else {
+            format!(
+                "Auto-Evolve: we have been playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() to check elapsed time and active code, smoothly evolve 1-2 layers with play_pattern(..., transition: \"blend\") at {bpm} BPM, then call sleep(bars: 24) to keep the live DJ session moving."
+            )
+        };
         self.submit_prompt(&prompt, true);
     }
 
-    // ── Local AI Agent Integration ───────────────────────────────────────────
+    fn wake_dj_now(&self) -> bool {
+        let (local_ctrl, ext_ctrl) = {
+            let st = self.state.borrow();
+            (st.agent_control.clone(), st.external_sleep_control.clone())
+        };
+        if let Some(ctrl) = local_ctrl
+            && ctrl.is_sleeping()
+        {
+            ctrl.wake(WakeReason::UserNext);
+            self.next_change_btn.set_visible(false);
+            self.dj_status_label.set_label(&omui::tr("Transitioning to next variation…"));
+            return true;
+        }
+        if let Some(ext) = ext_ctrl
+            && ext.is_sleeping()
+        {
+            ext.wake(WakeReason::UserNext);
+            self.next_change_btn.set_visible(false);
+            self.dj_status_label.set_label(&omui::tr("Signalled external DJ for next transition…"));
+            return true;
+        }
+        false
+    }
 
-    fn on_send_or_cancel(self: &Rc<Self>) {
-        if self.state.borrow().agent_running {
+    // ── Local AI Agent Integration & Lastbook-Style Offline Fallback ─────────
+
+    fn on_send_or_cancel(self: &Rc<Self>, from_enter: bool) {
+        let text = self.prompt_entry.text().trim().to_string();
+        let (running, local_sleeping) = {
+            let st = self.state.borrow();
+            (st.agent_running, st.agent_control.as_ref().is_some_and(|c| c.is_sleeping()))
+        };
+        if running && !from_enter && (text.is_empty() || !local_sleeping) {
             self.cancel_agent();
             return;
         }
-        let text = self.prompt_entry.text().trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -1498,28 +1609,86 @@ impl Studio {
 
     fn cancel_agent(&self) {
         let mut st = self.state.borrow_mut();
-        if let Some(flag) = st.agent_abort.take() {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(ctrl) = st.agent_control.take() {
+            ctrl.abort();
         }
         st.agent_running = false;
+        self.next_change_btn.set_visible(false);
         self.dj_spinner.set_visible(false);
         self.dj_spinner.stop();
         self.send_button.set_label(&omui::tr("Compose"));
     }
 
+    fn play_offline_fallback(self: &Rc<Self>, prompt: &str, prefer_different: bool) {
+        let (prev_title, prev_bpm, playing) = {
+            let st = self.state.borrow();
+            let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text()));
+            (st.active_title.clone(), bpm, st.playback == PlaybackState::Playing)
+        };
+        let exclude = if prefer_different || playing { Some(prev_title.as_str()) } else { None };
+        let matched = match_offline_preset(prompt, exclude);
+        let style = if !playing {
+            TransitionKind::Cut
+        } else if prev_bpm.is_some_and(|b| b.abs_diff(matched.bpm) <= 4) {
+            TransitionKind::Blend
+        } else {
+            TransitionKind::Handoff
+        };
+        self.load_and_play_pattern(&matched.title, &matched.code, style);
+        self.dj_status_label.set_label(&omui::trf(
+            "No local model — playing preset \"{}\" ({} BPM). Run `omarchy models use` or `algorave skill install`.",
+            &[&matched.title, &matched.bpm],
+        ));
+    }
+
     fn submit_prompt(self: &Rc<Self>, prompt: &str, quiet_auto: bool) {
-        // Cancel any previous turn so the newest user request wins immediately.
+        // If a live DJ (local or external CLI) is currently sleeping between transitions, wake and steer it immediately!
+        let (local_ctrl, ext_ctrl, known_offline) = {
+            let st = self.state.borrow();
+            (
+                st.agent_control.clone(),
+                st.external_sleep_control.clone(),
+                st.model.is_none() && st.model_error.is_some(),
+            )
+        };
+        if let Some(ctrl) = local_ctrl
+            && ctrl.is_sleeping()
+        {
+            ctrl.steer(prompt);
+            self.next_change_btn.set_visible(false);
+            self.dj_spinner.set_visible(true);
+            self.dj_spinner.start();
+            self.dj_status_label.set_label(&omui::tr("Steering live DJ…"));
+            return;
+        }
+        if let Some(ext) = ext_ctrl
+            && ext.is_sleeping()
+        {
+            ext.steer(prompt);
+            self.next_change_btn.set_visible(false);
+            self.dj_status_label.set_label(&omui::tr("Sent live steer to external DJ…"));
+            return;
+        }
+        if known_offline {
+            if !quiet_auto {
+                self.play_offline_fallback(prompt, false);
+            }
+            return;
+        }
+
+        // Cancel any previous in-flight generation so the newest user request wins immediately.
         self.cancel_agent();
 
-        let abort = Arc::new(AtomicBool::new(false));
+        let control = SessionControl::new();
         let history = {
             let mut st = self.state.borrow_mut();
             st.agent_running = true;
-            st.agent_abort = Some(abort.clone());
+            st.agent_control = Some(control.clone());
             st.agent_history.clone()
         };
 
         omui::clear(&self.dj_tools_box);
+        self.next_change_btn.set_visible(false);
         self.dj_spinner.set_visible(true);
         self.dj_spinner.start();
         self.send_button.set_label(&omui::tr("Cancel"));
@@ -1531,12 +1700,13 @@ impl Studio {
 
         let locator = self.locator.clone();
         let prompt_owned = prompt.to_string();
+        let prompt_for_fallback = prompt.to_string();
         let executor = StudioExecutor { studio_ptr: Rc::as_ptr(self) as usize };
         let (tx, rx) = async_channel::unbounded::<AgentEvent>();
 
         let held = omui::hold();
         std::thread::spawn(move || {
-            run_turn(&locator, history, &prompt_owned, &executor, &abort, &mut |ev| {
+            run_turn(&locator, history, &prompt_owned, &executor, &control, &mut |ev| {
                 let _ = tx.send_blocking(ev);
             });
         });
@@ -1583,13 +1753,50 @@ impl Studio {
                             }
                         }
                     }
+                    AgentEvent::SleepTick { remaining_secs, bars, note } => {
+                        streamed_text.clear();
+                        s.dj_spinner.stop();
+                        s.dj_spinner.set_visible(false);
+                        s.next_change_btn.set_visible(true);
+                        s.dj_status_label.set_label(&format_sleep_status("Live DJ", remaining_secs, bars, &note));
+                    }
+                    AgentEvent::SleepDone => {
+                        s.next_change_btn.set_visible(false);
+                        s.dj_spinner.set_visible(true);
+                        s.dj_spinner.start();
+                        s.dj_status_label.set_label(&omui::tr("Planning next transition…"));
+                    }
+                    AgentEvent::HistoryUpdate(history) => {
+                        s.state.borrow_mut().agent_history = history;
+                    }
+                    AgentEvent::ModelUnavailable(reason) => {
+                        {
+                            let mut st = s.state.borrow_mut();
+                            st.agent_running = false;
+                            st.agent_control = None;
+                            st.model = None;
+                            st.model_error = Some(reason);
+                        }
+                        s.next_change_btn.set_visible(false);
+                        s.dj_spinner.set_visible(false);
+                        s.dj_spinner.stop();
+                        s.send_button.set_label(&omui::tr("Compose"));
+                        s.model_button.set_label(&omui::tr("Offline · presets"));
+                        omui::set_class(&s.model_button, "ok", false);
+                        omui::set_class(&s.model_button, "missing", true);
+                        if !quiet_auto {
+                            s.play_offline_fallback(&prompt_for_fallback, false);
+                        }
+                        break;
+                    }
                     AgentEvent::Done { reply, model, history } => {
                         {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
-                            st.agent_abort = None;
+                            st.agent_control = None;
                             st.agent_history = history;
                         }
+                        s.next_change_btn.set_visible(false);
                         s.dj_spinner.set_visible(false);
                         s.dj_spinner.stop();
                         s.send_button.set_label(&omui::tr("Compose"));
@@ -1603,10 +1810,12 @@ impl Studio {
                         break;
                     }
                     AgentEvent::Aborted => {
-                        let mut st = s.state.borrow_mut();
-                        st.agent_running = false;
-                        st.agent_abort = None;
-                        drop(st);
+                        {
+                            let mut st = s.state.borrow_mut();
+                            st.agent_running = false;
+                            st.agent_control = None;
+                        }
+                        s.next_change_btn.set_visible(false);
                         s.dj_spinner.set_visible(false);
                         s.dj_spinner.stop();
                         s.send_button.set_label(&omui::tr("Compose"));
@@ -1614,10 +1823,12 @@ impl Studio {
                         break;
                     }
                     AgentEvent::Error(err) => {
-                        let mut st = s.state.borrow_mut();
-                        st.agent_running = false;
-                        st.agent_abort = None;
-                        drop(st);
+                        {
+                            let mut st = s.state.borrow_mut();
+                            st.agent_running = false;
+                            st.agent_control = None;
+                        }
+                        s.next_change_btn.set_visible(false);
                         s.dj_spinner.set_visible(false);
                         s.dj_spinner.stop();
                         s.send_button.set_label(&omui::tr("Compose"));
@@ -1636,13 +1847,41 @@ impl Studio {
     }
 
     fn state_json_for_agent(&self) -> Value {
-        let st = self.state.borrow();
+        let mut st = self.state.borrow_mut();
         let editor_code = self.editor.text();
-        let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&editor_code));
+        let code_ref = if st.active_code.is_empty() { &editor_code } else { &st.active_code };
+        let bpm = extract_bpm(code_ref).or_else(|| extract_bpm(&editor_code));
+        let beats_per_bar = extract_beats_per_bar(code_ref);
+        let bpm_f = bpm.unwrap_or(120) as f64;
+        let bar_secs = (60.0 / bpm_f) * beats_per_bar as f64;
+        let now = Instant::now();
+        let session_elapsed_s = st.session_started_at.map(|t| now.saturating_duration_since(t).as_secs()).unwrap_or(0);
+        let pat_elapsed_f =
+            st.pattern_started_at.map(|t| now.saturating_duration_since(t).as_secs_f64()).unwrap_or(0.0);
+        let pat_bars = ((pat_elapsed_f / bar_secs) * 10.0).round() / 10.0;
+        let (local_time, time_of_day) = local_clock_info();
+        let set_log_json: Vec<Value> = st
+            .set_log
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .map(|r| {
+                let played_s = r.ended_at.unwrap_or(now).saturating_duration_since(r.started_at).as_secs();
+                let mut item = json!({
+                    "title": r.title,
+                    "bpm": r.bpm,
+                    "playedSeconds": played_s,
+                });
+                if r.ended_at.is_none() {
+                    item["active"] = json!(true);
+                }
+                item
+            })
+            .collect();
+
         let queue_val = st.queue.as_ref().map(|q| {
-            let remaining_s = q
-                .ends_at
-                .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
+            let remaining_s = q.ends_at.map(|t| t.saturating_duration_since(now).as_secs());
             json!({
                 "index": q.index,
                 "total": q.sections.len(),
@@ -1650,6 +1889,9 @@ impl Studio {
                 "sections": q.sections.iter().map(|s| json!({ "title": s.title, "minutes": s.minutes })).collect::<Vec<_>>(),
             })
         });
+        let manual_edit = st.manual_edit_since_last_tool;
+        st.manual_edit_since_last_tool = false;
+
         json!({
             "playbackState": st.playback.as_str(),
             "title": st.active_title,
@@ -1657,6 +1899,18 @@ impl Studio {
             "activeCode": if st.active_code.is_empty() { editor_code } else { st.active_code.clone() },
             "vibe": st.current_vibe,
             "autoEvolve": st.prefs.auto_evolve,
+            "manualEditSinceLastTool": manual_edit,
+            "clock": {
+                "localTime": local_time,
+                "timeOfDay": time_of_day,
+                "beatsPerBar": beats_per_bar,
+                "barDurationSeconds": (bar_secs * 100.0).round() / 100.0,
+                "sessionElapsedSeconds": session_elapsed_s,
+                "currentPatternElapsedSeconds": pat_elapsed_f.round() as u64,
+                "currentPatternBars": pat_bars,
+                "transitionsPlayed": st.set_log.len(),
+                "setLog": set_log_json,
+            },
             "queue": queue_val,
             "recentTitles": st.recent_titles,
         })
@@ -1699,7 +1953,7 @@ impl Studio {
                         st.single_started_at = Some(Instant::now());
                         st.single_evolve_triggered = false;
                         st.followed_code = Some(code_for_play.clone());
-                        push_recent_title(&mut st.recent_titles, &final_title);
+                        record_section_started(&mut st, &final_title, &code_for_play, false);
                     }
                     s.refresh_queue_ui();
                     s.refresh_bpm_badge();
@@ -1830,7 +2084,7 @@ impl Studio {
             });
             st.active_title = opening.title.clone();
             st.followed_code = Some(opening.code.clone());
-            push_recent_title(&mut st.recent_titles, &opening.title);
+            record_section_started(&mut st, &opening.title, &opening.code, false);
         }
 
         self.title_entry.set_text(&opening.title);
@@ -1872,9 +2126,9 @@ impl Studio {
             } else {
                 let reason = st.model_error.clone().unwrap_or_else(|| omui::tr("No local chat model detected."));
                 (
-                    omui::tr("Set Up a Local AI Model"),
+                    omui::tr("AI DJ & External Agent Setup"),
                     omui::trf(
-                        "{}\n\nTo enable the continuous AI DJ, set up a local text model with:\n  omarchy models use best text\n\nor run any OpenAI-compatible local llama-server on http://127.0.0.1:9931 (or set ALGORAVE_LLM_URL).\n\nAll built-in presets, live code editing, and Strudel audio work even without a local model.",
+                        "{}\n\nOption 1 — Built-in local AI DJ:\n  omarchy models use best text\n(or run any OpenAI-compatible local llama-server on http://127.0.0.1:9931 / ALGORAVE_LLM_URL).\n\nOption 2 — Drive Algorave from your own coding agent (Claude Code, Codex, Antigravity, Ghost):\n  algorave skill install\nYour agent can then play, sleep, and evolve live sets via the `algorave` CLI.\n\nPresets, offline vibe matching, and live Strudel editing work even with no model.",
                         &[&reason],
                     ),
                 )
@@ -1938,6 +2192,194 @@ impl Studio {
         dialog.set_close_response("close");
         dialog.present(&self.window);
     }
+}
+
+fn start_control_server(studio_key: usize) -> Result<ControlServer, String> {
+    ControlServer::start(socket_path(), Arc::new(move |req| handle_control_request(studio_key, req)))
+}
+
+fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String> {
+    let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
+    match cmd {
+        "state" => with_studio_on_main(studio_key, |studio, tx| {
+            let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+        }),
+        "validate" => {
+            let code = req
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "validate requires non-empty `code`".to_string())?
+                .to_string();
+            with_studio_on_main(studio_key, move |studio, tx| {
+                studio.engine.validate(&code, move |res| match res {
+                    Ok(problems) => {
+                        let _ = tx.send_blocking(Ok(json!({ "valid": problems.is_empty(), "problems": problems })));
+                    }
+                    Err(e) => {
+                        let _ = tx.send_blocking(Err(e));
+                    }
+                });
+            })
+        }
+        "play" => {
+            let code = req
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "play requires non-empty `code`".to_string())?
+                .to_string();
+            let title =
+                req.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let transition = TransitionKind::parse(req.get("transition").and_then(Value::as_str));
+            let cycles = req.get("cycles").and_then(Value::as_u64).map(|n| n.clamp(1, 32) as u32);
+            let msg = with_studio_on_main(studio_key, move |studio, tx| {
+                studio.agent_play_pattern(code, title, transition, cycles, tx);
+            })?;
+            let state = with_studio_on_main(studio_key, |studio, tx| {
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+            })?;
+            Ok(json!({ "message": msg, "state": state }))
+        }
+        "queue" => {
+            let mode = match req.get("mode").and_then(Value::as_str) {
+                Some("append") => QueueMode::Append,
+                _ => QueueMode::Replace,
+            };
+            let arr = req
+                .get("sections")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "queue requires a `sections` array".to_string())?;
+            if arr.is_empty() || arr.len() > 8 {
+                return Err("queue requires between 1 and 8 sections".to_string());
+            }
+            let mut sections = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let code = item
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Section {} is missing `code`", idx + 1))?;
+                let title = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Section {}", idx + 1));
+                let minutes = item.get("minutes").and_then(Value::as_f64).unwrap_or(2.0).clamp(0.5, 15.0);
+                sections.push(SetSectionSpec { code: code.to_string(), title, minutes });
+            }
+            let msg = with_studio_on_main(studio_key, move |studio, tx| {
+                studio.agent_queue_set(sections, mode, tx);
+            })?;
+            let state = with_studio_on_main(studio_key, |studio, tx| {
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+            })?;
+            Ok(json!({ "message": msg, "state": state }))
+        }
+        "sleep" => {
+            let pre_state = with_studio_on_main(studio_key, |studio, tx| {
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+            })?;
+            if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
+                return Err(
+                    "Nothing is playing right now — run `algorave play` first before `algorave sleep`.".to_string()
+                );
+            }
+            let req_bars = req.get("bars").and_then(Value::as_u64).map(|b| b as u32);
+            let req_secs = req.get("seconds").and_then(Value::as_f64);
+            let note = req.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+            let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
+
+            let ctrl = SessionControl::new();
+            let ctrl_reg = ctrl.clone();
+            let _ = with_studio_on_main(studio_key, move |studio, tx| {
+                let prev = studio.state.borrow_mut().external_sleep_control.replace(ctrl_reg);
+                if let Some(old) = prev {
+                    old.abort();
+                }
+                studio.next_change_btn.set_visible(true);
+                let _ = tx.send_blocking(Ok(()));
+            });
+
+            let note_tick = note.clone();
+            let (slept_secs, wake) = ctrl.wait_for(target_secs, |rem| {
+                let status_text = format_sleep_status("External DJ", rem, resolved_bars, &note_tick);
+                glib::MainContext::default().invoke(move || {
+                    if let Some(s) = LIVE_STUDIOS.with(|m| m.borrow().get(&studio_key).and_then(Weak::upgrade)) {
+                        s.next_change_btn.set_visible(true);
+                        s.dj_status_label.set_label(&status_text);
+                    }
+                });
+            });
+
+            let post_state = with_studio_on_main(studio_key, |studio, tx| {
+                studio.state.borrow_mut().external_sleep_control = None;
+                studio.next_change_btn.set_visible(false);
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+            })
+            .unwrap_or(pre_state);
+
+            let mut payload = json!({
+                "sleptSeconds": (slept_secs * 10.0).round() / 10.0,
+                "requestedSeconds": (target_secs * 10.0).round() / 10.0,
+                "bars": resolved_bars,
+                "wokenBy": wake.as_str(),
+                "state": post_state,
+            });
+            if let WakeReason::UserSteer(msg) = wake {
+                payload["userMessage"] = json!(msg);
+            }
+            Ok(payload)
+        }
+        "stop" => with_studio_on_main(studio_key, |studio, tx| {
+            studio.stop_playback();
+            let _ = tx.send_blocking(Ok(json!({ "message": "Stopped playback." })));
+        }),
+        other => Err(format!("unknown control command \"{other}\"")),
+    }
+}
+
+fn format_sleep_status(who: &str, remaining_secs: u64, bars: Option<u32>, note: &str) -> String {
+    let time_part = if remaining_secs >= 60 {
+        format!("{}:{:02}", remaining_secs / 60, remaining_secs % 60)
+    } else {
+        format!("{remaining_secs}s")
+    };
+    let mut s = match bars {
+        Some(b) => format!("{who} · {time_part} left ({b} bars)"),
+        None => format!("{who} · {time_part} left"),
+    };
+    if !note.trim().is_empty() {
+        s.push_str(" — ");
+        s.push_str(note.trim());
+    }
+    s
+}
+
+fn record_section_started(st: &mut StudioState, title: &str, code: &str, manual_edit: bool) {
+    let now = Instant::now();
+    if st.session_started_at.is_none() {
+        st.session_started_at = Some(now);
+    }
+    st.pattern_started_at = Some(now);
+    if let Some(last) = st.set_log.last_mut()
+        && last.ended_at.is_none()
+    {
+        last.ended_at = Some(now);
+    }
+    let clean_title = if title.trim().is_empty() { "Untitled" } else { title.trim() };
+    let bpm = extract_bpm(code).unwrap_or(120);
+    st.set_log.push(PlayedSectionRecord { title: clean_title.to_string(), bpm, started_at: now, ended_at: None });
+    if st.set_log.len() > MAX_SET_LOG {
+        st.set_log.remove(0);
+    }
+    st.manual_edit_since_last_tool = manual_edit;
+    push_recent_title(&mut st.recent_titles, clean_title);
 }
 
 fn count_children(container: &gtk::Box) -> usize {
