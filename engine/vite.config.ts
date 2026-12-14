@@ -7,6 +7,11 @@ import { defineConfig, type Plugin } from "vite";
 const SUPERDOUGH_MODULE_SUFFIX = "/superdough/dist/index.mjs";
 const EMBEDDED_WORKLET =
   /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*"data:text\/javascript;base64,([A-Za-z0-9+/=]+)"/;
+// WebKitGTK + PipeWire filter-chain sinks can report destination.maxChannelCount === 0
+// while destination.channelCount is already 2; assigning 0 throws NotSupportedError and
+// aborts every superdough note and the analyser tap.
+const DEST_CHANNEL_ASSIGN =
+  /const\s+([A-Za-z_$][\w$]*)\s*=\s*this\.audioContext,\s*([A-Za-z_$][\w$]*)\s*=\s*\1\.destination\.maxChannelCount;\s*this\.audioContext\.destination\.channelCount\s*=\s*\2,/;
 
 function superdoughPackageRoot(): string {
   const fromEngine = createRequire(
@@ -46,7 +51,18 @@ function sameOriginSuperdoughWorklet(): Plugin {
         /"data:text\/javascript;base64,[A-Za-z0-9+/=]+"/,
         JSON.stringify("algorave://app/superdough-worklets.js"),
       );
-      return code.replace(declaration, replacement);
+      let transformed = code.replace(declaration, replacement);
+
+      const channelMatch = DEST_CHANNEL_ASSIGN.exec(transformed);
+      if (!channelMatch?.[1] || !channelMatch[2]) {
+        this.error("Could not find superdough's destination channelCount assignment.");
+      }
+      const [, ctxVar, maxVar] = channelMatch;
+      transformed = transformed.replace(
+        channelMatch[0],
+        `const ${ctxVar} = this.audioContext, ${maxVar} = ${ctxVar}.destination.maxChannelCount; if (${maxVar} > 0) { try { this.audioContext.destination.channelCount = ${maxVar}; } catch {} }`,
+      );
+      return transformed;
     },
     generateBundle() {
       if (!workletSource) {

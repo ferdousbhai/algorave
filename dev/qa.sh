@@ -71,11 +71,13 @@ BIN="$ROOT/target/debug/algorave"
 CLI_SOCK="$TMP_QA/cli.sock"
 BW_PORT=$((22000 + RANDOM % 10000))
 BW_DISP=":96"
-gtk4-broadwayd --address=127.0.0.1 --port="$BW_PORT" "$BW_DISP" >/dev/null 2>&1 &
+XDG_RUNTIME_DIR="$TMP_QA" gtk4-broadwayd --address=127.0.0.1 --port="$BW_PORT" "$BW_DISP" >/dev/null 2>&1 &
 BW_PID=$!
 sleep 0.3
 
-GDK_BACKEND=broadway BROADWAY_DISPLAY="$BW_DISP" \
+env -u DBUS_SESSION_BUS_ADDRESS \
+  XDG_RUNTIME_DIR="$TMP_QA" \
+  GDK_BACKEND=broadway BROADWAY_DISPLAY="$BW_DISP" \
   ALGORAVE_SOCKET="$CLI_SOCK" ALGORAVE_LLM_URL="none" \
   "$BIN" >/dev/null 2>&1 &
 APP_PID=$!

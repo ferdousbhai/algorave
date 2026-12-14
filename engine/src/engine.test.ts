@@ -201,4 +201,11 @@ describe("algorave expanded vocabulary & safety", () => {
   it("suggests close sound names via edit distance", () => {
     expect(closestSoundNames("sawtoth", ["sawtooth", "square", "sine"])).toContain("sawtooth");
   });
+
+  it("guards zero destination.maxChannelCount in the built engine bundle", () => {
+    const bundle = readFileSync(path.join(ROOT, "engine/dist/engine.js"), "utf8");
+    expect(bundle).toMatch(
+      /maxChannelCount;if\([A-Za-z_$][\w$]*>0\)try\{this\.audioContext\.destination\.channelCount=[A-Za-z_$][\w$]*\}catch\{\}/,
+    );
+  });
 });
