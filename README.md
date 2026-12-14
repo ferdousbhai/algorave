@@ -32,7 +32,17 @@ algorave sleep --bars 16 --note "Locking in the groove" # real-time wait; wakes 
 algorave stop                                           # silence playback and clear queue
 ```
 
-## Build & Install
+## Install
+
+On Omarchy:
+
+```sh
+curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash
+```
+
+Pass `--with-skill` (or run `algorave skill install`) to register the optional coding-agent skill for Claude Code, Codex, and Antigravity.
+
+## Build from Source
 
 Requires Rust, GTK 4 (`gtk4`), WebKitGTK 6 (`webkitgtk-6.0`), and `glib2`.
 
