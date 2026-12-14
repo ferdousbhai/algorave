@@ -24,6 +24,7 @@ function glide(param: AudioParam, value: number, context: AudioContext): void {
 
 export class AmbientMixer {
   private context: AudioContext | null = null;
+  private output: AudioNode | null = null;
   private source: AudioBufferSourceNode | null = null;
   private swell: OscillatorNode | null = null;
   private master: GainNode | null = null;
@@ -31,19 +32,27 @@ export class AmbientMixer {
   private levels: AmbientLevels = { rain: 0, brown: 0, pink: 0, white: 0 };
   private audible = false;
 
-  setLevels(levels: Partial<AmbientLevels>, context: AudioContext | null): void {
+  setLevels(
+    levels: Partial<AmbientLevels>,
+    context: AudioContext | null,
+    output: AudioNode | null = null,
+  ): void {
     this.levels = {
       rain: levels.rain ?? this.levels.rain,
       brown: levels.brown ?? this.levels.brown,
       pink: levels.pink ?? this.levels.pink,
       white: levels.white ?? this.levels.white,
     };
-    this.sync(context);
+    this.sync(context, output);
   }
 
-  setAudible(audible: boolean, context: AudioContext | null): void {
+  setAudible(
+    audible: boolean,
+    context: AudioContext | null,
+    output: AudioNode | null = null,
+  ): void {
     this.audible = audible;
-    this.sync(context);
+    this.sync(context, output);
   }
 
   stop(): void {
@@ -55,14 +64,16 @@ export class AmbientMixer {
       // Context may already be closed.
     }
     this.context = null;
+    this.output = null;
     this.source = null;
     this.swell = null;
     this.master = null;
     this.gains = null;
   }
 
-  private sync(context: AudioContext | null): void {
-    if (this.context && this.context !== context) {
+  private sync(context: AudioContext | null, output: AudioNode | null): void {
+    const targetOutput = output ?? context?.destination ?? null;
+    if ((this.context && this.context !== context) || (this.output && targetOutput && this.output !== targetOutput)) {
       this.stop();
     }
     const wanted =
@@ -77,9 +88,9 @@ export class AmbientMixer {
       }
       return;
     }
-    if (!context || context.state === "closed") return;
+    if (!context || context.state === "closed" || !targetOutput) return;
     if (!this.master) {
-      this.build(context);
+      this.build(context, targetOutput);
     }
     if (!this.master || !this.gains) return;
     glide(this.gains.rain.gain, levelGain(this.levels.rain), context);
@@ -89,7 +100,7 @@ export class AmbientMixer {
     glide(this.master.gain, 1, context);
   }
 
-  private build(context: AudioContext): void {
+  private build(context: AudioContext, output: AudioNode): void {
     const frames = Math.floor(context.sampleRate * NOISE_SECONDS);
     const buffer = context.createBuffer(2, frames, context.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
@@ -102,7 +113,7 @@ export class AmbientMixer {
 
     const master = context.createGain();
     master.gain.value = 0;
-    master.connect(context.destination);
+    master.connect(output);
 
     const makeGain = (): GainNode => {
       const g = context.createGain();
@@ -162,6 +173,7 @@ export class AmbientMixer {
     swell.start();
 
     this.context = context;
+    this.output = output;
     this.source = source;
     this.swell = swell;
     this.master = master;

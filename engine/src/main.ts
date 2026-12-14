@@ -91,6 +91,8 @@ async function resumeWithin(ctx: AudioContext, timeoutMs: number): Promise<void>
 
 class AlgoraveEngine {
   private audioCtx: AudioContext | null = null;
+  private mediaDest: MediaStreamAudioDestinationNode | null = null;
+  private mediaAudio: HTMLAudioElement | null = null;
   private repl: StrudelRepl | null = null;
   private safeScope: SafeStrudelScope | null = null;
   private analyser: AnalyserNode | null = null;
@@ -194,6 +196,29 @@ class AlgoraveEngine {
       try {
         const controller = getSuperdoughAudioController();
         controller.output.destinationGain.gain.value = this.masterGain;
+        // WebKitGTK + PipeWire DSP sinks can report destination.maxChannelCount === 0,
+        // causing AudioDestinationGStreamer to emit silence; route through a
+        // MediaStreamAudioDestinationNode -> <audio> element instead so GStreamer's
+        // media player pipeline outputs real stereo audio with zero double-playback.
+        if (
+          ctx.destination.maxChannelCount < 1 &&
+          typeof ctx.createMediaStreamDestination === "function" &&
+          typeof document !== "undefined"
+        ) {
+          const mediaDest = ctx.createMediaStreamDestination();
+          try {
+            controller.output.destinationGain.disconnect(ctx.destination);
+          } catch {
+            // Already disconnected.
+          }
+          controller.output.destinationGain.connect(mediaDest);
+          const audioEl = document.createElement("audio");
+          audioEl.autoplay = true;
+          audioEl.srcObject = mediaDest.stream;
+          document.body?.appendChild(audioEl);
+          this.mediaDest = mediaDest;
+          this.mediaAudio = audioEl;
+        }
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 2048;
         analyser.smoothingTimeConstant = 0.72;
@@ -343,6 +368,9 @@ class AlgoraveEngine {
       if (this.audioCtx && this.audioCtx.state !== "running") {
         await resumeWithin(this.audioCtx, 2_000);
       }
+      if (this.mediaAudio && this.mediaAudio.paused) {
+        void this.mediaAudio.play().catch(() => {});
+      }
       if (!this.repl) {
         return { ok: false, error: "Strudel REPL is not ready." };
       }
@@ -372,7 +400,7 @@ class AlgoraveEngine {
         if (transitionPattern) {
           await this.repl.setPattern(transitionPattern, true);
           this.activePattern = transitionPattern;
-          this.ambient.setAudible(true, this.audioCtx);
+          this.ambient.setAudible(true, this.audioCtx, this.mediaDest);
           this.startTelemetry();
           const reached = await this.waitForCycle(startCycle + durationCycles, op);
           if (!reached || op !== this.operationId) {
@@ -387,7 +415,7 @@ class AlgoraveEngine {
       this.activeCode = code;
       this.playbackState = "playing";
       this.lastError = null;
-      this.ambient.setAudible(true, this.audioCtx);
+      this.ambient.setAudible(true, this.audioCtx, this.mediaDest);
       this.startTelemetry();
       this.emitState();
       return { ok: true };
@@ -401,7 +429,7 @@ class AlgoraveEngine {
         this.activePattern = null;
         this.playbackState = "error";
         this.lastError = message;
-        this.ambient.setAudible(false, this.audioCtx);
+        this.ambient.setAudible(false, this.audioCtx, this.mediaDest);
         this.stopTelemetry();
       }
       this.emitState();
@@ -418,13 +446,14 @@ class AlgoraveEngine {
     this.activePattern = null;
     this.playbackState = "stopped";
     this.lastError = null;
-    this.ambient.setAudible(false, this.audioCtx);
+    this.ambient.setAudible(false, this.audioCtx, this.mediaDest);
+    this.mediaAudio?.pause();
     this.stopTelemetry();
     this.emitState();
   }
 
   setAmbient(levels: Partial<AmbientLevels>): void {
-    this.ambient.setLevels(levels, this.audioCtx);
+    this.ambient.setLevels(levels, this.audioCtx, this.mediaDest);
   }
 
   setMasterGain(gain: number): void {
