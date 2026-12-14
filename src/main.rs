@@ -6,6 +6,7 @@ mod cli;
 mod control;
 mod engine;
 mod model;
+mod omarchy_agent;
 mod presets;
 mod samples;
 mod skills;

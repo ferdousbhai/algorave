@@ -1,0 +1,8 @@
+{"do": "resize", "width": 1160, "height": 760}
+{"do": "wait", "role": "button", "name": "Antigravity (default)", "visible": true}
+{"do": "click", "role": "button", "name": "Warehouse 4AM"}
+{"do": "wait", "role": "label", "name": "LIVE", "visible": true}
+{"do": "wait", "role": "label", "name": "Dropped Fallback Opening then blended into Fallback Acid at 132 BPM.", "visible": true}
+{"do": "click", "role": "button", "name": "Stop playback (Ctrl+.)"}
+{"do": "wait", "role": "label", "name": "STOPPED", "visible": true}
+{"do": "quit"}

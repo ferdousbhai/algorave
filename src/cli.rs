@@ -5,6 +5,7 @@
 
 use crate::control::{is_running, send_request, socket_path};
 use crate::model::ModelLocator;
+use crate::omarchy_agent::discover_default_omarchy_agent;
 use crate::presets::{catalog, format_presets_for_agent};
 use crate::skills::{SKILLS, find_skill, topic_list};
 use crate::store::atomic_write;
@@ -150,10 +151,19 @@ fn run_status(args: &[String]) -> i32 {
             "reason": reason,
         }),
     };
+    let default_agent = match discover_default_omarchy_agent() {
+        Some(a) => json!({
+            "available": true,
+            "id": a.kind.id(),
+            "name": a.display_name(),
+        }),
+        None => json!({ "available": false }),
+    };
     print_json(&json!({
         "running": running,
         "socket": sock.display().to_string(),
         "localModel": model,
+        "defaultOmarchyAgent": default_agent,
     }))
 }
 

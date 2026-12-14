@@ -51,12 +51,19 @@ if [[ -n "$SHOT_DIR" ]]; then
   cd "$SHOT_DIR"
 fi
 
-echo "==> QA: tour.jsonl (local model + live sleep DJ loop)"
-ALGORAVE_SOCKET="$TMP_QA/tour.sock" ALGORAVE_LLM_URL="http://127.0.0.1:${PORT}/v1" \
+echo "==> QA: tour.jsonl (Tier 1: local model + live sleep DJ loop)"
+ALGORAVE_SOCKET="$TMP_QA/tour.sock" ALGORAVE_LLM_URL="http://127.0.0.1:${PORT}/v1" ALGORAVE_DEFAULT_AGENT="none" \
   "$OMUI_QA_SH" "$ROOT/target/debug/algorave" "$ROOT/dev/qa/tour.jsonl"
 
-echo "==> QA: offline.jsonl (Lastbook-style no-local-model preset fallback)"
-ALGORAVE_SOCKET="$TMP_QA/offline.sock" ALGORAVE_LLM_URL="none" \
+echo "==> QA: default-agent.jsonl (Tier 2: no local model -> Omarchy default agent fallback)"
+chmod +x "$ROOT/dev/mock-omarchy-agent.sh"
+ALGORAVE_SOCKET="$TMP_QA/default-agent.sock" ALGORAVE_LLM_URL="none" \
+  ALGORAVE_DEFAULT_AGENT="agy" ALGORAVE_DEFAULT_AGENT_CMD="$ROOT/dev/mock-omarchy-agent.sh" \
+  ALGORAVE_QA_BIN="$ROOT/target/debug/algorave" \
+  "$OMUI_QA_SH" "$ROOT/target/debug/algorave" "$ROOT/dev/qa/default-agent.jsonl"
+
+echo "==> QA: offline.jsonl (Tier 3: no local model, no default agent -> offline preset fallback)"
+ALGORAVE_SOCKET="$TMP_QA/offline.sock" ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" \
   "$OMUI_QA_SH" "$ROOT/target/debug/algorave" "$ROOT/dev/qa/offline.jsonl"
 
 echo "==> QA: external CLI + Unix control socket (status, guide, presets, play, sleep, state, stop)"

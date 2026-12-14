@@ -10,6 +10,7 @@ use crate::agent::{
 use crate::control::{ControlServer, socket_path};
 use crate::engine::{AudioEngine, EngineEvent, PlaybackState};
 use crate::model::{DiscoveredModel, ModelLocator};
+use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, run_omarchy_agent_turn};
 use crate::presets::{
     LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_beats_per_bar, extract_bpm, match_offline_preset,
 };
@@ -103,6 +104,8 @@ struct StudioState {
     external_sleep_control: Option<Arc<SessionControl>>,
     control_server: Option<ControlServer>,
     model: Option<DiscoveredModel>,
+    default_agent: Option<DefaultOmarchyAgent>,
+    default_agent_session_id: Option<String>,
     model_error: Option<String>,
     library: Vec<SavedPattern>,
     prefs: StudioPrefs,
@@ -501,6 +504,8 @@ impl Studio {
                 external_sleep_control: None,
                 control_server: None,
                 model: None,
+                default_agent: None,
+                default_agent_session_id: None,
                 model_error: None,
                 library,
                 prefs,
@@ -1143,11 +1148,13 @@ impl Studio {
         let locator = self.locator.clone();
         let weak = Rc::downgrade(self);
         omui::background(
-            move || locator.discover(),
+            move || (locator.discover(), discover_default_omarchy_agent()),
             move |res| {
                 let Some(s) = weak.upgrade() else { return };
+                let Ok((local_res, fallback_agent)) = res else { return };
                 let mut st = s.state.borrow_mut();
-                match res.and_then(|inner| inner) {
+                st.default_agent = fallback_agent.clone();
+                match local_res {
                     Ok(model) => {
                         let badge = model.badge_label();
                         st.model = Some(model);
@@ -1162,13 +1169,19 @@ impl Studio {
                         st.model = None;
                         st.model_error = Some(err);
                         drop(st);
-                        s.model_button.set_label(&omui::tr("Offline · presets"));
-                        omui::set_class(&s.model_button, "ok", false);
-                        omui::set_class(&s.model_button, "missing", true);
-                        if idle {
-                            s.dj_status_label.set_label(&omui::tr(
-                                "No local model running — prompts play matching presets. Run `omarchy models use` or `algorave skill install`.",
-                            ));
+                        if let Some(agent) = fallback_agent {
+                            s.model_button.set_label(&agent.badge_label());
+                            omui::set_class(&s.model_button, "ok", true);
+                            omui::set_class(&s.model_button, "missing", false);
+                        } else {
+                            s.model_button.set_label(&omui::tr("Offline · presets"));
+                            omui::set_class(&s.model_button, "ok", false);
+                            omui::set_class(&s.model_button, "missing", true);
+                            if idle {
+                                s.dj_status_label.set_label(&omui::tr(
+                                    "No local model or default agent — prompts play matching presets. Run `omarchy models use` or `omarchy default agent`.",
+                                ));
+                            }
                         }
                     }
                 }
@@ -1500,18 +1513,20 @@ impl Studio {
                 let on_last = q.index + 1 >= q.sections.len();
                 let advance = q.ends_at.is_some_and(|t| now >= t) && !on_last;
                 let near_end = q.ends_at.is_none_or(|t| t.saturating_duration_since(now).as_secs() <= EVOLVE_LEAD_SECS);
+                let has_ai = st.model.is_some() || st.default_agent.is_some();
                 let evolve = st.prefs.auto_evolve
                     && on_last
                     && near_end
                     && !st.agent_running
-                    && st.model.is_some()
+                    && has_ai
                     && q.auto_evolve_requested_for_len != q.sections.len();
                 (advance, evolve)
             } else {
+                let has_ai = st.model.is_some() || st.default_agent.is_some();
                 let single_due = st.prefs.auto_evolve
                     && !st.single_evolve_triggered
                     && !st.agent_running
-                    && st.model.is_some()
+                    && has_ai
                     && st.single_started_at.is_some_and(|t| t.elapsed().as_secs() >= SINGLE_TRACK_EVOLVE_SECS);
                 (false, single_due)
             }
@@ -1540,12 +1555,18 @@ impl Studio {
         if self.wake_dj_now() {
             return;
         }
-        let (title, vibe, bpm, has_queue, has_model) = {
+        let (title, vibe, bpm, has_queue, has_ai) = {
             let st = self.state.borrow();
             let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text())).unwrap_or(126);
-            (st.active_title.clone(), st.current_vibe.clone(), bpm, st.queue.is_some(), st.model.is_some())
+            (
+                st.active_title.clone(),
+                st.current_vibe.clone(),
+                bpm,
+                st.queue.is_some(),
+                st.model.is_some() || st.default_agent.is_some(),
+            )
         };
-        if !has_model {
+        if !has_ai {
             let query = if vibe.trim().is_empty() { title } else { vibe };
             self.play_offline_fallback(&query, true);
             return;
@@ -1642,13 +1663,13 @@ impl Studio {
     }
 
     fn submit_prompt(self: &Rc<Self>, prompt: &str, quiet_auto: bool) {
-        // If a live DJ (local or external CLI) is currently sleeping between transitions, wake and steer it immediately!
+        // If a live DJ (local or external/default Omarchy agent) is sleeping, wake and steer it immediately!
         let (local_ctrl, ext_ctrl, known_offline) = {
             let st = self.state.borrow();
             (
                 st.agent_control.clone(),
                 st.external_sleep_control.clone(),
-                st.model.is_none() && st.model_error.is_some(),
+                st.model.is_none() && st.default_agent.is_none() && st.model_error.is_some(),
             )
         };
         if let Some(ctrl) = local_ctrl
@@ -1680,11 +1701,12 @@ impl Studio {
         self.cancel_agent();
 
         let control = SessionControl::new();
-        let history = {
+        let studio_snapshot = self.state_json_for_agent();
+        let (history, prior_session_id) = {
             let mut st = self.state.borrow_mut();
             st.agent_running = true;
             st.agent_control = Some(control.clone());
-            st.agent_history.clone()
+            (st.agent_history.clone(), st.default_agent_session_id.clone())
         };
 
         omui::clear(&self.dj_tools_box);
@@ -1695,27 +1717,74 @@ impl Studio {
         self.dj_status_label.set_label(&if quiet_auto {
             omui::tr("Auto-evolving next sections…")
         } else {
-            omui::tr("Composing with local AI…")
+            omui::tr("Composing with AI DJ…")
         });
 
         let locator = self.locator.clone();
         let prompt_owned = prompt.to_string();
         let prompt_for_fallback = prompt.to_string();
         let executor = StudioExecutor { studio_ptr: Rc::as_ptr(self) as usize };
-        let (tx, rx) = async_channel::unbounded::<AgentEvent>();
+        let algorave_bin = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("algorave"));
+        let sock_path = socket_path();
+        let (tx, rx) = async_channel::unbounded::<(AgentEvent, Option<String>)>();
 
         let held = omui::hold();
         std::thread::spawn(move || {
-            run_turn(&locator, history, &prompt_owned, &executor, &control, &mut |ev| {
-                let _ = tx.send_blocking(ev);
+            let mut local_unavailable: Option<String> = None;
+            run_turn(&locator, history.clone(), &prompt_owned, &executor, &control, &mut |ev| {
+                if let AgentEvent::ModelUnavailable(reason) = ev {
+                    local_unavailable = Some(reason);
+                } else {
+                    let _ = tx.send_blocking((ev, None));
+                }
             });
+
+            if let Some(reason) = local_unavailable {
+                if control.is_aborted() {
+                    let _ = tx.send_blocking((AgentEvent::Aborted, None));
+                    return;
+                }
+                if let Some(fallback) = discover_default_omarchy_agent() {
+                    let display = fallback.display_name().to_string();
+                    match run_omarchy_agent_turn(
+                        &fallback,
+                        &prompt_owned,
+                        &studio_snapshot,
+                        &algorave_bin,
+                        &sock_path,
+                        prior_session_id.as_deref(),
+                        &control,
+                        &mut |ev| {
+                            let _ = tx.send_blocking((ev, None));
+                        },
+                    ) {
+                        Ok(res) => {
+                            let _ = tx.send_blocking((
+                                AgentEvent::Done { reply: res.reply, model: display, history },
+                                res.session_id,
+                            ));
+                        }
+                        Err(err) if err == "aborted" || control.is_aborted() => {
+                            let _ = tx.send_blocking((AgentEvent::Aborted, None));
+                        }
+                        Err(err) => {
+                            let _ = tx.send_blocking((AgentEvent::Error(err), None));
+                        }
+                    }
+                } else {
+                    let _ = tx.send_blocking((AgentEvent::ModelUnavailable(reason), None));
+                }
+            }
         });
 
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let mut streamed_text = String::new();
-            while let Ok(ev) = rx.recv().await {
+            while let Ok((ev, new_session_id)) = rx.recv().await {
                 let Some(s) = weak.upgrade() else { break };
+                if let Some(sid) = new_session_id {
+                    s.state.borrow_mut().default_agent_session_id = Some(sid);
+                }
                 match ev {
                     AgentEvent::Status(msg) => {
                         s.dj_status_label.set_label(&msg);
@@ -2119,8 +2188,17 @@ impl Studio {
                 (
                     omui::tr("Local AI DJ Connected"),
                     omui::trf(
-                        "Model: {}\nEndpoint: {}\nContext window: {} tokens\n\nAlgorave discovers Omarchy local models (`omarchy models`) and shared local llama-server endpoints (127.0.0.1:9931 / 8080) with zero cloud calls.",
+                        "Model: {}\nEndpoint: {}\nContext window: {} tokens\n\nAlgorave uses your local model by default (`omarchy models` or shared local llama-server on 127.0.0.1:9931 / 8080). If no local model is running, it falls back to your default Omarchy agent (`omarchy default agent`).",
                         &[&m.display_name, &m.url, &m.context],
+                    ),
+                )
+            } else if let Some(agent) = st.default_agent.as_ref() {
+                let name = agent.display_name();
+                (
+                    omui::tr("Omarchy Default Agent Active"),
+                    omui::trf(
+                        "Fallback agent: {} (`omarchy default agent`)\n\nNo local model server is running right now, so Algorave automatically uses your default Omarchy agent to DJ live via the `algorave` CLI.\n\nTo use a local model instead, run:\n  omarchy models use best text\n\nor start a local OpenAI-compatible server on http://127.0.0.1:9931.",
+                        &[&name],
                     ),
                 )
             } else {
@@ -2128,7 +2206,7 @@ impl Studio {
                 (
                     omui::tr("AI DJ & External Agent Setup"),
                     omui::trf(
-                        "{}\n\nOption 1 — Built-in local AI DJ:\n  omarchy models use best text\n(or run any OpenAI-compatible local llama-server on http://127.0.0.1:9931 / ALGORAVE_LLM_URL).\n\nOption 2 — Drive Algorave from your own coding agent (Claude Code, Codex, Antigravity, Ghost):\n  algorave skill install\nYour agent can then play, sleep, and evolve live sets via the `algorave` CLI.\n\nPresets, offline vibe matching, and live Strudel editing work even with no model.",
+                        "{}\n\nOption 1 — Local model (used by default when running):\n  omarchy models use best text\n(or run any local OpenAI-compatible llama-server on http://127.0.0.1:9931 / ALGORAVE_LLM_URL).\n\nOption 2 — Default Omarchy agent (automatic fallback):\n  omarchy default agent <agy|claude|codex|opencode|pi>\n\nOption 3 — Drive Algorave from any coding agent:\n  algorave skill install\n\nPresets, offline vibe matching, and live Strudel editing work even with no model.",
                         &[&reason],
                     ),
                 )
