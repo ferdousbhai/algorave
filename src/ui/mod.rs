@@ -4,8 +4,8 @@ pub mod editor;
 pub mod visualizer;
 
 use crate::agent::{
-    AgentEvent, QueueMode, SessionControl, SetSectionSpec, ToolExecutor, TransitionKind, WakeReason, local_clock_info,
-    resolve_sleep_duration, run_turn,
+    AgentEvent, SessionControl, ToolExecutor, TransitionKind, WakeReason, local_clock_info, resolve_sleep_duration,
+    run_turn,
 };
 use crate::control::{ControlServer, socket_path};
 use crate::engine::{AudioEngine, EngineEvent, PlaybackState};
@@ -26,10 +26,9 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use visualizer::Visualizer;
 
-const EVOLVE_LEAD_SECS: u64 = 40;
 const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
 const MAX_HISTORY_TITLES: usize = 12;
 const MAX_SET_LOG: usize = 12;
@@ -41,7 +40,6 @@ pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("Ctrl+Return", "Play or apply pattern"),
             ("Ctrl+.", "Stop playback"),
-            ("Ctrl+N", "Skip to next queued section"),
             ("Ctrl+E", "Evolve set with local AI now"),
         ],
     ),
@@ -57,14 +55,6 @@ pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     ),
     ("Window", &[("F1 / Ctrl+?", "Show or hide shortcuts"), ("Ctrl+W / Ctrl+Q", "Close window and quit")]),
 ];
-
-#[derive(Clone)]
-struct ActiveQueue {
-    sections: Vec<SetSectionSpec>,
-    index: usize,
-    ends_at: Option<Instant>,
-    auto_evolve_requested_for_len: usize,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -90,7 +80,6 @@ struct StudioState {
     active_code: String,
     active_title: String,
     current_vibe: String,
-    queue: Option<ActiveQueue>,
     session_started_at: Option<Instant>,
     pattern_started_at: Option<Instant>,
     set_log: Vec<PlayedSectionRecord>,
@@ -109,7 +98,6 @@ struct StudioState {
     model_error: Option<String>,
     library: Vec<SavedPattern>,
     prefs: StudioPrefs,
-    followed_code: Option<String>,
     sidebar_tab: SidebarTab,
 }
 
@@ -129,7 +117,6 @@ pub struct Studio {
     title_entry: gtk::Entry,
     bpm_badge: gtk::Label,
     play_button: gtk::Button,
-    skip_button: gtk::Button,
     stop_button: gtk::Button,
 
     // Sidebar controls
@@ -140,9 +127,6 @@ pub struct Studio {
 
     // Stage controls
     error_banner: omui::Banner,
-    queue_strip: gtk::Box,
-    queue_chips: gtk::Box,
-    queue_timer_label: gtk::Label,
     dj_status_label: gtk::Label,
     dj_tools_box: gtk::Box,
     next_change_btn: gtk::Button,
@@ -198,9 +182,9 @@ fn with_studio_on_main<T: Send + 'static>(
 }
 
 impl ToolExecutor for StudioExecutor {
-    fn get_state(&self) -> Result<Value, String> {
-        with_studio_on_main(self.studio_ptr, |studio, tx| {
-            let snap = studio.state_json_for_agent();
+    fn state_snapshot(&self, clear_manual_edit: bool) -> Result<Value, String> {
+        with_studio_on_main(self.studio_ptr, move |studio, tx| {
+            let snap = studio.state_json_for_agent(clear_manual_edit);
             let _ = tx.send_blocking(Ok(snap));
         })
     }
@@ -216,19 +200,6 @@ impl ToolExecutor for StudioExecutor {
         let title = title.map(str::to_string);
         with_studio_on_main(self.studio_ptr, move |studio, tx| {
             studio.agent_play_pattern(code, title, transition, cycles, tx);
-        })
-    }
-
-    fn queue_set(&self, sections: Vec<SetSectionSpec>, mode: QueueMode) -> Result<String, String> {
-        with_studio_on_main(self.studio_ptr, move |studio, tx| {
-            studio.agent_queue_set(sections, mode, tx);
-        })
-    }
-
-    fn stop(&self) -> Result<String, String> {
-        with_studio_on_main(self.studio_ptr, |studio, tx| {
-            studio.stop_playback();
-            let _ = tx.send_blocking(Ok("Stopped playback.".to_string()));
         })
     }
 }
@@ -283,10 +254,6 @@ impl Studio {
             .build();
         omui::i18n::bind_tooltip(&play_button, "Play or apply pattern (Ctrl+Return)");
 
-        let skip_button = omui::icon_button(omui::icons::name::FORWARD, "");
-        omui::i18n::bind_tooltip(&skip_button, "Skip to next queued section (Ctrl+N)");
-        skip_button.set_sensitive(false);
-
         let stop_button = omui::icon_button(omui::icons::name::PAUSE, "");
         omui::i18n::bind_tooltip(&stop_button, "Stop playback (Ctrl+.)");
         stop_button.set_sensitive(false);
@@ -316,7 +283,6 @@ impl Studio {
         header.pack_end(&skills_btn);
         header.pack_end(&layers_btn);
         header.pack_end(&stop_button);
-        header.pack_end(&skip_button);
         header.pack_end(&play_button);
         window.set_titlebar(Some(&header));
 
@@ -364,30 +330,6 @@ impl Studio {
         let visualizer = Visualizer::new(&theme);
         let error_banner = omui::Banner::new("", Some(&omui::tr("Dismiss")));
         error_banner.set_icon(Some(omui::icons::name::WARNING), "error");
-
-        // Set queue strip (visible when multi-section set is running)
-        let queue_strip = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .visible(false)
-            .css_classes(["queue-strip"])
-            .build();
-        let queue_chips =
-            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).hexpand(true).build();
-        let queue_scroll = gtk::ScrolledWindow::builder()
-            .hexpand(true)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .child(&queue_chips)
-            .build();
-        let queue_timer_label =
-            gtk::Label::builder().css_classes(["caption", "monospace", "numeric", "dim-label"]).build();
-        let evolve_more_btn = gtk::Button::builder().css_classes(["flat", "nudge-chip"]).build();
-        omui::i18n::bind_label(&evolve_more_btn, "Evolve +");
-        omui::i18n::bind_tooltip(&evolve_more_btn, "Ask the local AI DJ to compose upcoming sections (Ctrl+E)");
-        queue_strip.append(&queue_scroll);
-        queue_strip.append(&queue_timer_label);
-        queue_strip.append(&evolve_more_btn);
 
         // Pattern editor (user edit callback wired after Rc construction via cell)
         let edit_cb: DeferredCallback = Rc::new(RefCell::new(None));
@@ -442,7 +384,7 @@ impl Studio {
         auto_evolve_switch.update_property(&[gtk::accessible::Property::Label("Auto-Evolve")]);
         omui::i18n::bind_tooltip(
             &auto_evolve_switch,
-            "Automatically compose and crossfade fresh sections before a set ends",
+            "Automatically evolve and crossfade fresh variations in real time",
         );
 
         let prompt_entry = gtk::Entry::builder()
@@ -478,7 +420,6 @@ impl Studio {
 
         stage.append(&visualizer.root);
         stage.append(&error_banner.widget);
-        stage.append(&queue_strip);
         stage.append(&editor.root);
         stage.append(&dj_console);
         stage.append(&engine.host_widget);
@@ -503,7 +444,6 @@ impl Studio {
                 active_code: String::new(),
                 active_title: initial_title,
                 current_vibe: prefs.last_vibe.clone(),
-                queue: None,
                 session_started_at: None,
                 pattern_started_at: None,
                 set_log: Vec::new(),
@@ -522,23 +462,18 @@ impl Studio {
                 model_error: None,
                 library,
                 prefs,
-                followed_code: None,
                 sidebar_tab: SidebarTab::Vibes,
             }),
             model_button,
             title_entry,
             bpm_badge,
             play_button,
-            skip_button,
             stop_button,
             tab_vibes,
             tab_presets,
             tab_saved,
             sidebar_list,
             error_banner,
-            queue_strip,
-            queue_chips,
-            queue_timer_label,
             dj_status_label,
             dj_tools_box,
             next_change_btn,
@@ -603,14 +538,6 @@ impl Studio {
         }
         {
             let weak = Rc::downgrade(&studio);
-            studio.skip_button.connect_clicked(move |_| {
-                if let Some(s) = weak.upgrade() {
-                    s.skip_next_section();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(&studio);
             studio.stop_button.connect_clicked(move |_| {
                 if let Some(s) = weak.upgrade() {
                     s.stop_playback();
@@ -638,14 +565,6 @@ impl Studio {
             export_btn.connect_clicked(move |_| {
                 if let Some(s) = weak.upgrade() {
                     s.export_current_pattern();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(&studio);
-            evolve_more_btn.connect_clicked(move |_| {
-                if let Some(s) = weak.upgrade() {
-                    s.trigger_evolution_now();
                 }
             });
         }
@@ -768,14 +687,6 @@ impl Studio {
         }
         {
             let weak = Rc::downgrade(&studio);
-            keys.on_always("<Control>n", move || {
-                if let Some(s) = weak.upgrade() {
-                    s.skip_next_section();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(&studio);
             keys.on_always("<Control>e", move || {
                 if let Some(s) = weak.upgrade() {
                     s.trigger_evolution_now();
@@ -870,7 +781,6 @@ impl Studio {
                     s.visualizer.refresh_labels();
                     s.refresh_transport_buttons();
                     s.refresh_bpm_badge();
-                    s.update_queue_countdown();
                     s.prompt_entry
                         .set_placeholder_text(Some(&omui::tr("Describe a vibe, tempo, mood, or live shift…")));
                     if !s.state.borrow().agent_running {
@@ -1121,7 +1031,7 @@ impl Studio {
             if let Some(s) = weak.upgrade() {
                 s.load_and_play_pattern(&r_title, &r_code, TransitionKind::Handoff);
                 let prompt = format!(
-                    "Start from the currently playing \"{r_title}\" ({r_bpm} BPM) pattern and append 3 evolving continuation sections with queue_set(mode: \"append\") that keep its tempo and sonic world while taking the groove on an arc."
+                    "Riff continuously from the currently playing \"{r_title}\" ({r_bpm} BPM) pattern: smoothly evolve 1-2 layers with transition: \"blend\" and hold_bars: 24, keeping its tempo and sonic world while taking the groove on a live arc."
                 );
                 s.state.borrow_mut().current_vibe = r_title.clone();
                 s.submit_prompt(&prompt, true);
@@ -1293,8 +1203,6 @@ impl Studio {
         };
         self.play_button.set_label(&play_label);
         self.stop_button.set_sensitive(active);
-        let has_next = st.queue.as_ref().is_some_and(|q| q.index + 1 < q.sections.len());
-        self.skip_button.set_sensitive(has_next);
     }
 
     fn load_and_play_pattern(self: &Rc<Self>, title: &str, code: &str, style: TransitionKind) {
@@ -1303,13 +1211,10 @@ impl Studio {
         {
             let mut st = self.state.borrow_mut();
             st.active_title = title.to_string();
-            st.queue = None;
             st.single_started_at = Some(Instant::now());
             st.single_evolve_triggered = false;
-            st.followed_code = Some(code.to_string());
             record_section_started(&mut st, title, code, false);
         }
-        self.refresh_queue_ui();
         self.refresh_bpm_badge();
         self.play_code_direct(code, style, None);
     }
@@ -1323,13 +1228,10 @@ impl Studio {
         let title = self.title_entry.text().to_string();
         {
             let mut st = self.state.borrow_mut();
-            st.queue = None;
             st.single_started_at = Some(Instant::now());
             st.single_evolve_triggered = false;
-            st.followed_code = Some(code.clone());
             record_section_started(&mut st, &title, &code, true);
         }
-        self.refresh_queue_ui();
         self.play_code_direct(&code, TransitionKind::Cut, None);
     }
 
@@ -1348,7 +1250,6 @@ impl Studio {
         self.cancel_agent();
         let ext = {
             let mut st = self.state.borrow_mut();
-            st.queue = None;
             st.session_started_at = None;
             st.pattern_started_at = None;
             st.set_log.clear();
@@ -1362,7 +1263,6 @@ impl Studio {
         }
         self.next_change_btn.set_visible(false);
         self.engine.stop();
-        self.refresh_queue_ui();
         self.refresh_transport_buttons();
     }
 
@@ -1438,145 +1338,25 @@ impl Studio {
         );
     }
 
-    // ── Queue & Continuous Auto-Evolve ───────────────────────────────────────
-
-    fn refresh_queue_ui(self: &Rc<Self>) {
-        omui::clear(&self.queue_chips);
-        let queue_opt = self.state.borrow().queue.clone();
-        let Some(q) = queue_opt else {
-            self.queue_strip.set_visible(false);
-            self.refresh_transport_buttons();
-            return;
-        };
-        self.queue_strip.set_visible(true);
-        for (idx, sec) in q.sections.iter().enumerate() {
-            let chip = gtk::Button::builder()
-                .label(format!("{}. {}", idx + 1, sec.title))
-                .css_classes(if idx == q.index {
-                    vec!["flat", "queue-chip", "current"]
-                } else {
-                    vec!["flat", "queue-chip"]
-                })
-                .build();
-            let weak = Rc::downgrade(self);
-            chip.connect_clicked(move |_| {
-                if let Some(s) = weak.upgrade() {
-                    s.jump_to_queue_section(idx, TransitionKind::Blend);
-                }
-            });
-            self.queue_chips.append(&chip);
-        }
-        self.update_queue_countdown();
-        self.refresh_transport_buttons();
-    }
-
-    fn update_queue_countdown(&self) {
-        let st = self.state.borrow();
-        let Some(q) = st.queue.as_ref() else {
-            self.queue_timer_label.set_label("");
-            return;
-        };
-        let label = match q.ends_at {
-            Some(deadline) => {
-                let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
-                format!("{}/{}, {}:{:02}", q.index + 1, q.sections.len(), rem / 60, rem % 60)
-            }
-            None => {
-                let tag = if st.prefs.auto_evolve { omui::tr("evolving") } else { omui::tr("holding") };
-                format!("{}/{} · {tag}", q.index + 1, q.sections.len())
-            }
-        };
-        self.queue_timer_label.set_label(&label);
-    }
-
-    fn jump_to_queue_section(self: &Rc<Self>, idx: usize, style: TransitionKind) {
-        let section = {
-            let mut st = self.state.borrow_mut();
-            let auto_evolve = st.prefs.auto_evolve;
-            let Some(q) = st.queue.as_mut() else { return };
-            if idx >= q.sections.len() {
-                return;
-            }
-            q.index = idx;
-            let sec = q.sections[idx].clone();
-            let secs = (sec.minutes * 60.0).round().max(15.0) as u64;
-            q.ends_at = if idx + 1 < q.sections.len() || auto_evolve {
-                Some(Instant::now() + Duration::from_secs(secs))
-            } else {
-                None
-            };
-            st.active_title = sec.title.clone();
-            record_section_started(&mut st, &sec.title, &sec.code, false);
-            sec
-        };
-
-        let should_follow = {
-            let st = self.state.borrow();
-            st.followed_code.as_deref().is_none_or(|prev| prev.trim() == self.editor.text().trim())
-        };
-        if should_follow {
-            self.title_entry.set_text(&section.title);
-            self.editor.set_text(&section.code);
-            self.state.borrow_mut().followed_code = Some(section.code.clone());
-            self.refresh_bpm_badge();
-        }
-        self.refresh_queue_ui();
-        self.play_code_direct(&section.code, style, None);
-    }
-
-    fn skip_next_section(self: &Rc<Self>) {
-        let next =
-            self.state.borrow().queue.as_ref().and_then(|q| (q.index + 1 < q.sections.len()).then_some(q.index + 1));
-        if let Some(idx) = next {
-            self.jump_to_queue_section(idx, TransitionKind::Blend);
-        }
-    }
+    // ── Continuous Auto-Evolve ───────────────────────────────────────────────
 
     fn tick_set_scheduler(self: &Rc<Self>) {
-        let (should_advance, should_evolve) = {
+        let should_evolve = {
             let st = self.state.borrow();
             if st.playback != PlaybackState::Playing {
                 return;
             }
-            if let Some(q) = st.queue.as_ref() {
-                let now = Instant::now();
-                let on_last = q.index + 1 >= q.sections.len();
-                let advance = q.ends_at.is_some_and(|t| now >= t) && !on_last;
-                let near_end = q.ends_at.is_none_or(|t| t.saturating_duration_since(now).as_secs() <= EVOLVE_LEAD_SECS);
-                let has_ai = st.model.is_some() || st.default_agent.is_some();
-                let evolve = st.prefs.auto_evolve
-                    && on_last
-                    && near_end
-                    && !st.agent_running
-                    && has_ai
-                    && q.auto_evolve_requested_for_len != q.sections.len();
-                (advance, evolve)
-            } else {
-                let has_ai = st.model.is_some() || st.default_agent.is_some();
-                let single_due = st.prefs.auto_evolve
-                    && !st.single_evolve_triggered
-                    && !st.agent_running
-                    && has_ai
-                    && st.single_started_at.is_some_and(|t| t.elapsed().as_secs() >= SINGLE_TRACK_EVOLVE_SECS);
-                (false, single_due)
-            }
+            let has_ai = st.model.is_some() || st.default_agent.is_some();
+            st.prefs.auto_evolve
+                && !st.single_evolve_triggered
+                && !st.agent_running
+                && st.external_sleep_control.is_none()
+                && has_ai
+                && st.single_started_at.is_some_and(|t| t.elapsed().as_secs() >= SINGLE_TRACK_EVOLVE_SECS)
         };
 
-        self.update_queue_countdown();
-
-        if should_advance {
-            self.skip_next_section();
-            return;
-        }
         if should_evolve {
-            {
-                let mut st = self.state.borrow_mut();
-                if let Some(q) = st.queue.as_mut() {
-                    q.auto_evolve_requested_for_len = q.sections.len();
-                } else {
-                    st.single_evolve_triggered = true;
-                }
-            }
+            self.state.borrow_mut().single_evolve_triggered = true;
             self.trigger_evolution_now();
         }
     }
@@ -1585,16 +1365,10 @@ impl Studio {
         if self.wake_dj_now() {
             return;
         }
-        let (title, vibe, bpm, has_queue, has_ai) = {
+        let (title, vibe, bpm, has_ai) = {
             let st = self.state.borrow();
             let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text())).unwrap_or(126);
-            (
-                st.active_title.clone(),
-                st.current_vibe.clone(),
-                bpm,
-                st.queue.is_some(),
-                st.model.is_some() || st.default_agent.is_some(),
-            )
+            (st.active_title.clone(), st.current_vibe.clone(), bpm, st.model.is_some() || st.default_agent.is_some())
         };
         if !has_ai {
             let query = if vibe.trim().is_empty() { title } else { vibe };
@@ -1602,15 +1376,9 @@ impl Studio {
             return;
         }
         let vibe_hint = if vibe.trim().is_empty() { String::new() } else { format!(" (vibe: {vibe})") };
-        let prompt = if has_queue {
-            format!(
-                "Auto-Evolve: we are playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() if needed, then call queue_set(mode: \"append\") with 2 or 3 fresh, audibly distinct continuation sections at {bpm} BPM that carry the set smoothly forward without interrupting the current track."
-            )
-        } else {
-            format!(
-                "Auto-Evolve: we have been playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() to check elapsed time and active code, smoothly evolve 1-2 layers with play_pattern(..., transition: \"blend\") at {bpm} BPM, then call sleep(bars: 24) to keep the live DJ session moving."
-            )
-        };
+        let prompt = format!(
+            "Auto-Evolve: we have been playing \"{title}\" at {bpm} BPM{vibe_hint}. Smoothly evolve 1-2 layers with transition: \"blend\" and hold_bars: 24 at {bpm} BPM to keep the live DJ session moving."
+        );
         self.submit_prompt(&prompt, true);
     }
 
@@ -1693,6 +1461,12 @@ impl Studio {
     }
 
     fn submit_prompt(self: &Rc<Self>, prompt: &str, quiet_auto: bool) {
+        if !quiet_auto && is_stop_command(prompt) {
+            self.stop_playback();
+            self.dj_status_label.set_label(&omui::tr("Stopped."));
+            return;
+        }
+
         // If a live DJ (local or external/default Omarchy agent) is sleeping, wake and steer it immediately!
         let (local_ctrl, ext_ctrl, known_offline) = {
             let st = self.state.borrow();
@@ -1731,7 +1505,7 @@ impl Studio {
         self.cancel_agent();
 
         let control = SessionControl::new();
-        let studio_snapshot = self.state_json_for_agent();
+        let studio_snapshot = self.state_json_for_agent(false);
         let (history, prior_session_id) = {
             let mut st = self.state.borrow_mut();
             st.agent_running = true;
@@ -1945,7 +1719,7 @@ impl Studio {
         });
     }
 
-    fn state_json_for_agent(&self) -> Value {
+    fn state_json_for_agent(&self, clear_manual_edit: bool) -> Value {
         let mut st = self.state.borrow_mut();
         let editor_code = self.editor.text();
         let code_ref = if st.active_code.is_empty() { &editor_code } else { &st.active_code };
@@ -1979,17 +1753,10 @@ impl Studio {
             })
             .collect();
 
-        let queue_val = st.queue.as_ref().map(|q| {
-            let remaining_s = q.ends_at.map(|t| t.saturating_duration_since(now).as_secs());
-            json!({
-                "index": q.index,
-                "total": q.sections.len(),
-                "remainingSeconds": remaining_s,
-                "sections": q.sections.iter().map(|s| json!({ "title": s.title, "minutes": s.minutes })).collect::<Vec<_>>(),
-            })
-        });
         let manual_edit = st.manual_edit_since_last_tool;
-        st.manual_edit_since_last_tool = false;
+        if clear_manual_edit {
+            st.manual_edit_since_last_tool = false;
+        }
 
         json!({
             "playbackState": st.playback.as_str(),
@@ -2010,7 +1777,6 @@ impl Studio {
                 "transitionsPlayed": st.set_log.len(),
                 "setLog": set_log_json,
             },
-            "queue": queue_val,
             "recentTitles": st.recent_titles,
         })
     }
@@ -2035,10 +1801,7 @@ impl Studio {
                     let _ = tx.send_blocking(Err(err));
                 }
                 Ok(problems) if !problems.is_empty() => {
-                    let msg = format!(
-                        "Pattern rejected — fix these and call play_pattern again:\n- {}",
-                        problems.join("\n- ")
-                    );
+                    let msg = format!("Pattern rejected — fix these and call play again:\n- {}", problems.join("\n- "));
                     let _ = tx.send_blocking(Err(msg));
                 }
                 Ok(_) => {
@@ -2048,13 +1811,10 @@ impl Studio {
                     {
                         let mut st = s.state.borrow_mut();
                         st.active_title = final_title.clone();
-                        st.queue = None;
                         st.single_started_at = Some(Instant::now());
                         st.single_evolve_triggered = false;
-                        st.followed_code = Some(code_for_play.clone());
                         record_section_started(&mut st, &final_title, &code_for_play, false);
                     }
-                    s.refresh_queue_ui();
                     s.refresh_bpm_badge();
 
                     let weak2 = Rc::downgrade(&s);
@@ -2071,140 +1831,6 @@ impl Studio {
                         }
                     });
                 }
-            }
-        });
-    }
-
-    fn agent_queue_set(
-        self: &Rc<Self>,
-        sections: Vec<SetSectionSpec>,
-        mode: QueueMode,
-        tx: async_channel::Sender<Result<String, String>>,
-    ) {
-        self.validate_sections_seq(sections, 0, Vec::new(), mode, tx);
-    }
-
-    fn validate_sections_seq(
-        self: &Rc<Self>,
-        sections: Vec<SetSectionSpec>,
-        idx: usize,
-        mut errors: Vec<String>,
-        mode: QueueMode,
-        tx: async_channel::Sender<Result<String, String>>,
-    ) {
-        if idx >= sections.len() {
-            if !errors.is_empty() {
-                let msg =
-                    format!("Queued nothing — fix these problems and call queue_set again:\n- {}", errors.join("\n- "));
-                let _ = tx.send_blocking(Err(msg));
-                return;
-            }
-            self.commit_validated_queue(sections, mode, tx);
-            return;
-        }
-
-        let weak = Rc::downgrade(self);
-        let code = sections[idx].code.clone();
-        self.engine.validate(&code, move |res| {
-            let Some(s) = weak.upgrade() else {
-                let _ = tx.send_blocking(Err("Window closed.".to_string()));
-                return;
-            };
-            match res {
-                Err(e) => errors.push(format!("Section {}: {e}", idx + 1)),
-                Ok(probs) => {
-                    for p in probs {
-                        errors.push(format!("Section {}: {p}", idx + 1));
-                    }
-                }
-            }
-            s.validate_sections_seq(sections, idx + 1, errors, mode, tx);
-        });
-    }
-
-    fn commit_validated_queue(
-        self: &Rc<Self>,
-        sections: Vec<SetSectionSpec>,
-        mode: QueueMode,
-        tx: async_channel::Sender<Result<String, String>>,
-    ) {
-        let count = sections.len();
-        let total_mins: f64 = sections.iter().map(|s| s.minutes).sum();
-
-        if mode == QueueMode::Append {
-            let mut st = self.state.borrow_mut();
-            let playing = st.playback == PlaybackState::Playing;
-            if let Some(q) = st.queue.as_mut() {
-                q.sections.extend(sections);
-                if q.ends_at.is_none() {
-                    let cur_mins = q.sections.get(q.index).map_or(1.5, |s| s.minutes);
-                    q.ends_at = Some(Instant::now() + Duration::from_secs((cur_mins * 60.0).round() as u64));
-                }
-                drop(st);
-                self.refresh_queue_ui();
-                let _ = tx.send_blocking(Ok(format!(
-                    "Appended {count} sections (~{total_mins:.1} min) seamlessly behind the playing section."
-                )));
-                return;
-            } else if playing && !st.active_code.is_empty() {
-                // Upgrade single playing track into a queue with the newly appended sections next.
-                let mut all =
-                    vec![SetSectionSpec { code: st.active_code.clone(), title: st.active_title.clone(), minutes: 1.0 }];
-                all.extend(sections);
-                st.queue = Some(ActiveQueue {
-                    sections: all,
-                    index: 0,
-                    ends_at: Some(Instant::now() + Duration::from_secs(30)),
-                    auto_evolve_requested_for_len: 0,
-                });
-                drop(st);
-                self.refresh_queue_ui();
-                let _ = tx.send_blocking(Ok(format!(
-                    "Appended {count} continuation sections (~{total_mins:.1} min); crossfading next."
-                )));
-                return;
-            }
-        }
-
-        // Replace mode (or nothing currently playing): start section 0 immediately.
-        let opening = sections[0].clone();
-        let first_secs = (opening.minutes * 60.0).round().max(15.0) as u64;
-        {
-            let mut st = self.state.borrow_mut();
-            st.queue = Some(ActiveQueue {
-                sections,
-                index: 0,
-                ends_at: if count > 1 || st.prefs.auto_evolve {
-                    Some(Instant::now() + Duration::from_secs(first_secs))
-                } else {
-                    None
-                },
-                auto_evolve_requested_for_len: 0,
-            });
-            st.active_title = opening.title.clone();
-            st.followed_code = Some(opening.code.clone());
-            record_section_started(&mut st, &opening.title, &opening.code, false);
-        }
-
-        self.title_entry.set_text(&opening.title);
-        self.editor.set_text(&opening.code);
-        self.refresh_bpm_badge();
-        self.refresh_queue_ui();
-
-        let style = if self.state.borrow().playback == PlaybackState::Playing {
-            TransitionKind::Blend
-        } else {
-            TransitionKind::Cut
-        };
-        self.engine.play(&opening.code, style, None, move |res| match res {
-            Ok(()) => {
-                let _ = tx.send_blocking(Ok(format!(
-                    "Queued {count} sections (~{total_mins:.1} min) and started \"{}\".",
-                    opening.title
-                )));
-            }
-            Err(err) => {
-                let _ = tx.send_blocking(Err(format!("Failed starting set: {err}")));
             }
         });
     }
@@ -2310,7 +1936,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
     match cmd {
         "state" => with_studio_on_main(studio_key, |studio, tx| {
-            let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+            let _ = tx.send_blocking(Ok(studio.state_json_for_agent(true)));
         }),
         "validate" => {
             let code = req
@@ -2347,51 +1973,13 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                 studio.agent_play_pattern(code, title, transition, cycles, tx);
             })?;
             let state = with_studio_on_main(studio_key, |studio, tx| {
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
-            })?;
-            Ok(json!({ "message": msg, "state": state }))
-        }
-        "queue" => {
-            let mode = match req.get("mode").and_then(Value::as_str) {
-                Some("append") => QueueMode::Append,
-                _ => QueueMode::Replace,
-            };
-            let arr = req
-                .get("sections")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "queue requires a `sections` array".to_string())?;
-            if arr.is_empty() || arr.len() > 8 {
-                return Err("queue requires between 1 and 8 sections".to_string());
-            }
-            let mut sections = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let code = item
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| format!("Section {} is missing `code`", idx + 1))?;
-                let title = item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Section {}", idx + 1));
-                let minutes = item.get("minutes").and_then(Value::as_f64).unwrap_or(2.0).clamp(0.5, 15.0);
-                sections.push(SetSectionSpec { code: code.to_string(), title, minutes });
-            }
-            let msg = with_studio_on_main(studio_key, move |studio, tx| {
-                studio.agent_queue_set(sections, mode, tx);
-            })?;
-            let state = with_studio_on_main(studio_key, |studio, tx| {
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(false)));
             })?;
             Ok(json!({ "message": msg, "state": state }))
         }
         "sleep" => {
             let pre_state = with_studio_on_main(studio_key, |studio, tx| {
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(false)));
             })?;
             if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
                 return Err(
@@ -2428,7 +2016,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             let post_state = with_studio_on_main(studio_key, |studio, tx| {
                 studio.state.borrow_mut().external_sleep_control = None;
                 studio.next_change_btn.set_visible(false);
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent()));
+                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(true)));
             })
             .unwrap_or(pre_state);
 
@@ -2498,6 +2086,11 @@ fn count_children(container: &gtk::Box) -> usize {
         child = w.next_sibling();
     }
     n
+}
+
+fn is_stop_command(prompt: &str) -> bool {
+    let cleaned = prompt.trim().trim_end_matches(['.', '!', '?']).trim().to_ascii_lowercase();
+    matches!(cleaned.as_str(), "stop" | "stop playback" | "stop music" | "stop the music" | "silence" | "hush" | "mute")
 }
 
 fn push_recent_title(recent: &mut Vec<String>, title: &str) {

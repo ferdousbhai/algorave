@@ -11,9 +11,7 @@
 {"do": "click", "role": "button", "name": "Vibes"}
 {"do": "wait", "role": "button", "name": "Warehouse 4AM", "visible": true}
 {"do": "click", "role": "button", "name": "Warehouse 4AM"}
-{"do": "wait", "role": "button", "name": "1. Sub Opening", "visible": true}
-{"do": "wait", "role": "button", "name": "2. Acid Lift", "visible": true}
-{"do": "wait", "role": "button", "name": "3. Dub Melt", "visible": true}
+{"do": "wait", "role": "label", "name": "Live 132 BPM Berlin acid session: Sub Opening -> Acid Lift.", "visible": true}
 {"do": "shot", "path": "algorave-live.png"}
 {"do": "key", "keys": "F2"}
 {"do": "wait", "role": "dialog", "visible": true}

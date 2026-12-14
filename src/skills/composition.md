@@ -34,7 +34,7 @@ A section plays for 1.5–3 minutes, so the listener's ear needs real musical ph
   - Slice-by-slice Amen: `n("0 1 2 3".add("<0 4 8 12>")).s("amencutup").cut(1).rarely(x => x.ply(2))`
 - **Tape & Analog Warmth**: Subtle chorus (`.add(note("0,.08"))`), gentle tape drift (`.add(note(perlin.range(-0.08, 0.08)))`), or light saturation (`.drive(0.2)` / `.coarse(4)` on lo-fi guitars).
 
-## 5. Self-Check Before Calling `play_pattern` or `queue_set`
+## 5. Self-Check Before Playing
 1. Is it ONE pure Strudel expression (no `const`, `;`, `setcpm`, `$:`)?
 2. Does it end with `.cpm(bpm/4)` at an appropriate tempo?
 3. Are ALL sound names & banks verified from `vocabulary`?

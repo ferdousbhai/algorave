@@ -20,13 +20,12 @@ pub const HELP: &str = "algorave — native Omarchy live-coding Strudel studio &
 Commands:
   open                                                    open the studio window (same as `algorave` alone)
   status                                                  studio window state and local model availability
-  state                                                   live pattern, title, BPM, local clock, elapsed time, bars, queue, setLog
+  state                                                   live pattern, title, BPM, local clock, elapsed time, bars, setLog
   play [--title NAME] [--transition blend|handoff|cut] [--cycles N] [CODE | -]
                                                           validate and play/crossfade Strudel code in the running studio
   sleep [--bars N | --seconds S] [--note TEXT]            wait in real time with studio countdown; wakes on steer/skip
-  queue [--mode replace|append] [--file PATH | -]         validate and queue JSON sections [{title, code, minutes}]
   validate [CODE | -]                                     validate Strudel code against the live sound registry
-  stop                                                    silence playback and clear queue
+  stop                                                    silence playback
   guide [genres|vocabulary|composition|transitions|presets]
                                                           print built-in Strudel & Algorave craft guides (works offline)
   presets                                                 list curated vibes and verified presets as JSON (works offline)
@@ -74,7 +73,6 @@ pub fn run_command(args: &[String]) -> i32 {
         "validate" => run_validate(rest),
         "play" => run_play(rest),
         "sleep" => run_sleep(rest),
-        "queue" => run_queue(rest),
         other => {
             eprintln!("algorave: unknown command {other:?} (see: algorave --help)");
             1
@@ -346,76 +344,6 @@ fn run_sleep(args: &[String]) -> i32 {
     }
     let sock = socket_path();
     match send_request(&sock, &req, true) {
-        Ok(res) => print_json(&res),
-        Err(e) => fail(e),
-    }
-}
-
-fn run_queue(args: &[String]) -> i32 {
-    let mut mode = "replace".to_string();
-    let mut file: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--mode" => {
-                let Some(val) = args.get(i + 1) else {
-                    return fail("--mode requires replace or append");
-                };
-                if !matches!(val.as_str(), "replace" | "append") {
-                    return fail(format!("invalid --mode {val:?} (expected replace or append)"));
-                }
-                mode = val.clone();
-                i += 2;
-            }
-            "--file" => {
-                let Some(val) = args.get(i + 1) else {
-                    return fail("--file requires a path");
-                };
-                file = Some(val.clone());
-                i += 2;
-            }
-            "-" if file.is_none() => {
-                file = Some("-".to_string());
-                i += 1;
-            }
-            other => {
-                return fail(format!(
-                    "unknown argument {other:?} (usage: algorave queue [--mode replace|append] [--file PATH | -])"
-                ));
-            }
-        }
-    }
-
-    let raw = match file.as_deref() {
-        Some("-") | None => {
-            let mut s = String::new();
-            if let Err(e) = io::stdin().read_to_string(&mut s) {
-                return fail(format!("failed reading stdin: {e}"));
-            }
-            s
-        }
-        Some(path) => match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => return fail(format!("failed reading {path}: {e}")),
-        },
-    };
-
-    let parsed: Value = match serde_json::from_str(raw.trim()) {
-        Ok(v) => v,
-        Err(e) => return fail(format!("invalid JSON sections: {e}")),
-    };
-    let sections = match parsed {
-        Value::Array(arr) => Value::Array(arr),
-        Value::Object(mut obj) => match obj.remove("sections") {
-            Some(Value::Array(arr)) => Value::Array(arr),
-            _ => return fail("queue JSON must be an array of {title, code, minutes?} or {\"sections\": [...]}"),
-        },
-        _ => return fail("queue JSON must be an array of {title, code, minutes?}"),
-    };
-
-    let sock = socket_path();
-    match send_request(&sock, &json!({ "cmd": "queue", "mode": mode, "sections": sections }), false) {
         Ok(res) => print_json(&res),
         Err(e) => fail(e),
     }

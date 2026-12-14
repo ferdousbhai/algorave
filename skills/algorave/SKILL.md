@@ -17,8 +17,7 @@ algorave presets                                        # JSON list of curated v
 algorave validate 'CODE'                                # validate Strudel code against live sound registry (or stdin via -)
 algorave play --title "NAME" [--transition blend|handoff|cut] [--cycles N] 'CODE'   # validate & play/crossfade (or stdin via -)
 algorave sleep [--bars 16 | --seconds 35] [--note "Letting groove lock in"]         # wait in real time; wakes on listener steer/skip
-algorave queue [--mode replace|append] --file set.json  # validate & queue [{title, code, minutes}] (or stdin via -)
-algorave stop                                           # silence playback and clear queue
+algorave stop                                           # silence playback
 algorave open                                           # launch the desktop studio window
 ```
 

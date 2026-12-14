@@ -1,12 +1,10 @@
 //! Pure-Rust local streaming DJ agent over OpenAI-compatible `/chat/completions`.
-//! Reuses Ghost's & Lastbook's proven patterns: minimalist self-documenting tools,
-//! Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline `<think>`
-//! splitting, sliding-window context trimming, and deterministic tool_call replay.
+//! Uses a single minimalist `play` tool (validate + play/crossfade + optional real-time
+//! musical hold), Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline
+//! `<think>` splitting, sliding-window context trimming, and deterministic tool_call replay.
 
 use crate::model::{DiscoveredModel, ModelLocator, http_agent};
-use crate::presets::format_presets_for_agent;
-use crate::skills::{SYSTEM_PROMPT, find_skill, topic_list};
-use serde::{Deserialize, Serialize};
+use crate::skills::SYSTEM_PROMPT;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
@@ -17,7 +15,6 @@ use std::time::{Duration, Instant};
 const MAX_ROUNDS_WITHOUT_SLEEP: usize = 10;
 const ROUND_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_ERROR_BODY: usize = 16 * 1024;
-const MAX_SECTIONS_PER_SET: usize = 8;
 pub const MIN_SLEEP_SECS: f64 = 4.0;
 pub const MAX_SLEEP_SECS: f64 = 180.0;
 pub const DEFAULT_SLEEP_BARS: u32 = 16;
@@ -50,7 +47,7 @@ struct ControlInner {
 }
 
 /// Shared synchronization handle for an active live DJ session (local model OR external CLI `sleep`).
-/// Supports instant cancellation, early "Next now" wake-up, and live steering while sleeping.
+/// Supports instant cancellation, early "Next now" wake-up, and live steering while holding a groove.
 pub struct SessionControl {
     abort: AtomicBool,
     sleeping: AtomicBool,
@@ -109,7 +106,7 @@ impl SessionControl {
         self.cvar.notify_all();
     }
 
-    /// Sleep for `logical_secs` (scaled by `sleep_scale` for tests/QA), emitting countdown ticks
+    /// Wait for `logical_secs` (scaled by `sleep_scale` for tests/QA), emitting countdown ticks
     /// once per second and waking immediately on `abort`, `wake`, or `steer`.
     pub fn wait_for(&self, logical_secs: f64, mut on_tick: impl FnMut(u64)) -> (f64, WakeReason) {
         struct SleepFlag<'a>(&'a AtomicBool);
@@ -210,19 +207,6 @@ pub fn resolve_sleep_duration(bars: Option<u32>, seconds: Option<f64>, state: &V
     (secs, Some(DEFAULT_SLEEP_BARS))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SetSectionSpec {
-    pub code: String,
-    pub title: String,
-    pub minutes: f64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum QueueMode {
-    Replace,
-    Append,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransitionKind {
     Blend,
@@ -266,7 +250,9 @@ pub enum AgentEvent {
 
 /// Bridge from the pure-Rust agent thread to the live studio transport & Strudel validator.
 pub trait ToolExecutor: Send + Sync {
-    fn get_state(&self) -> Result<Value, String>;
+    /// Snapshot of studio state; `clear_manual_edit` acknowledges `manualEditSinceLastTool`
+    /// only when the snapshot is delivered directly into the model's context.
+    fn state_snapshot(&self, clear_manual_edit: bool) -> Result<Value, String>;
     fn play_pattern(
         &self,
         code: &str,
@@ -274,109 +260,45 @@ pub trait ToolExecutor: Send + Sync {
         transition: TransitionKind,
         cycles: Option<u32>,
     ) -> Result<String, String>;
-    fn queue_set(&self, sections: Vec<SetSectionSpec>, mode: QueueMode) -> Result<String, String>;
-    fn stop(&self) -> Result<String, String>;
 }
 
-/// Minimalist 6-tool schema declared to the local model.
+/// Single minimalist tool declared to the local model.
 pub fn dj_tools() -> Value {
     json!([
         {
             "type": "function",
             "function": {
-                "name": "read_skill",
-                "description": "Read a built-in Strudel & Algorave guide: vocabulary, composition, genres, transitions, or presets.",
+                "name": "play",
+                "description": "Validate and play/crossfade a Strudel expression, then optionally let it breathe in real musical time (waking early if the listener steers or clicks Next). Omit `code` only to keep the active groove riding for `hold_bars`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "topic": {
+                        "code": {
                             "type": "string",
-                            "enum": ["vocabulary", "composition", "genres", "transitions", "presets"]
+                            "description": "Single pure Strudel expression ending with .cpm(bpm/4) (or /3). Omit only to hold the currently playing pattern unchanged."
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": "Short 2-4 word section title."
+                        },
+                        "transition": {
+                            "type": "string",
+                            "enum": ["blend", "handoff", "cut"],
+                            "description": "blend (same-tempo crossfade), handoff (tempo/genre shift), or cut (instant drop)."
+                        },
+                        "cycles": {
+                            "type": "integer",
+                            "description": "Optional crossfade length in cycles (1-32)."
+                        },
+                        "hold_bars": {
+                            "type": "integer",
+                            "description": "Musical bars to hold before waking for the next evolution (4-64, e.g. 16 or 24; 0 returns immediately). Defaults to 16 when autoEvolve is true, 0 when false."
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Short live cue shown on the studio countdown (e.g. 'Letting the 909 pocket settle')."
                         }
                     },
-                    "required": ["topic"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_state",
-                "description": "Inspect active pattern code, title, BPM, playback state, local wall clock, session elapsed time, bars played, queue, and set timeline.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
-                    "required": []
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "play_pattern",
-                "description": "Validate against live Strudel sound registry and play/crossfade one Strudel expression.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": { "type": "string" },
-                        "title": { "type": "string" },
-                        "transition": { "type": "string", "enum": ["blend", "handoff", "cut"] },
-                        "cycles": { "type": "integer" }
-                    },
-                    "required": ["code", "title"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "sleep",
-                "description": "Let the active pattern breathe in real musical time before your next transition. Wakes early if the listener steers or skips, returning fresh clock/elapsed/bars state.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "bars": { "type": "integer", "description": "Musical bars to wait (4-64, e.g. 16 or 24), converted via active BPM." },
-                        "seconds": { "type": "number", "description": "Explicit seconds to wait (4-180) when not specifying bars." },
-                        "note": { "type": "string", "description": "Short live cue shown on the studio countdown (e.g. 'Letting the 909 pocket settle')." }
-                    },
-                    "required": []
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "queue_set",
-                "description": "Validate all sections and queue a pre-planned multi-section set (mode: replace or append).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "mode": { "type": "string", "enum": ["replace", "append"] },
-                        "sections": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "code": { "type": "string" },
-                                    "title": { "type": "string" },
-                                    "minutes": { "type": "number" }
-                                },
-                                "required": ["code", "title"]
-                            }
-                        }
-                    },
-                    "required": ["sections"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "stop",
-                "description": "Stop playback and clear the active queue.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {},
                     "required": []
                 }
             }
@@ -384,7 +306,7 @@ pub fn dj_tools() -> Value {
     ])
 }
 
-/// Run one local DJ session (single prompt or continuous live `play_pattern -> sleep -> play_pattern` loop).
+/// Run one local DJ session (single prompt or continuous live `play` with `hold_bars` loop).
 pub fn run_turn(
     locator: &ModelLocator,
     history: Vec<Value>,
@@ -451,7 +373,7 @@ fn run_loop(
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<(String, Vec<Value>), LoopError> {
     let budget = history_char_budget(model.context);
-    let stamped = stamp_prompt_with_clock(user_prompt, executor);
+    let stamped = stamp_prompt_with_state(user_prompt, executor);
     history.push(json!({ "role": "user", "content": stamped }));
     compact_session_history(&mut history, budget);
 
@@ -539,19 +461,22 @@ fn run_loop(
             on_event(AgentEvent::ToolStart { summary: start_summary });
             let (ok, mut output, end_summary, slept) = if let Some(err) = parse_err {
                 (false, err.clone(), err, false)
-            } else if call.name == "sleep" {
-                match execute_sleep_tool(&args, executor, control, on_event) {
-                    SleepOutcome::Completed { ok, output, summary, slept, stop_session } => {
+            } else if call.name == "play" {
+                match execute_play_tool(&args, executor, control, on_event) {
+                    PlayOutcome::Completed { ok, output, summary, slept, stop_session } => {
                         if stop_session {
                             paused_auto_evolve = true;
                         }
                         (ok, output, summary, slept)
                     }
-                    SleepOutcome::Aborted => return Err(LoopError::Aborted),
+                    PlayOutcome::Aborted => return Err(LoopError::Aborted),
                 }
             } else {
-                let (ok, out, sum) = execute_tool(&call.name, &args, executor);
-                (ok, out, sum, false)
+                let msg = format!(
+                    "Unknown tool \"{}\". Only `play` is available — studio state is already in your prompt and holding uses `play(..., hold_bars: N)`.",
+                    call.name
+                );
+                (false, msg.clone(), short_line(&msg), false)
             };
 
             if slept {
@@ -559,7 +484,7 @@ fn run_loop(
             }
             if idx + 1 == total && !slept && rounds_left <= 2 {
                 output.push_str(&format!(
-                    "\n[Rounds left in this cycle: {rounds_left}. Play valid music and call sleep() or finish concisely.]"
+                    "\n[Rounds left in this cycle: {rounds_left}. Call play with valid Strudel code or finish concisely.]"
                 ));
             }
             on_event(AgentEvent::ToolEnd { ok, summary: end_summary });
@@ -568,7 +493,7 @@ fn run_loop(
                 "tool_call_id": call.id,
                 "content": output,
             }));
-            if call.name == "play_pattern" || call.name == "queue_set" || slept {
+            if (call.name == "play" && ok) || slept {
                 on_event(AgentEvent::HistoryUpdate(history.clone()));
             }
             if paused_auto_evolve {
@@ -578,33 +503,106 @@ fn run_loop(
     }
 }
 
-enum SleepOutcome {
+enum PlayOutcome {
     Completed { ok: bool, output: String, summary: String, slept: bool, stop_session: bool },
     Aborted,
 }
 
-fn execute_sleep_tool(
+fn execute_play_tool(
     args: &Value,
     executor: &dyn ToolExecutor,
     control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
-) -> SleepOutcome {
-    let pre_state = match executor.get_state() {
+) -> PlayOutcome {
+    let code = args.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let title = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let transition = TransitionKind::parse(args.get("transition").and_then(Value::as_str));
+    let cycles = args.get("cycles").and_then(Value::as_u64).map(|n| n.clamp(1, 32) as u32);
+    let explicit_hold_bars = args.get("hold_bars").or_else(|| args.get("bars")).and_then(Value::as_u64);
+    let explicit_hold_secs = args.get("seconds").and_then(Value::as_f64).filter(|s| s.is_finite());
+    let note = args.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+
+    let played_msg = if let Some(src) = code {
+        match executor.play_pattern(src, title, transition, cycles) {
+            Ok(msg) => Some(msg),
+            Err(err) => {
+                return PlayOutcome::Completed {
+                    ok: false,
+                    output: err.clone(),
+                    summary: short_line(&err),
+                    slept: false,
+                    stop_session: false,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let pre_state = match executor.state_snapshot(false) {
         Ok(s) => s,
         Err(err) => {
-            return SleepOutcome::Completed {
+            if let Some(msg) = played_msg {
+                return PlayOutcome::Completed {
+                    ok: true,
+                    output: msg.clone(),
+                    summary: msg,
+                    slept: false,
+                    stop_session: false,
+                };
+            }
+            return PlayOutcome::Completed {
                 ok: false,
                 output: err.clone(),
-                summary: err,
+                summary: short_line(&err),
                 slept: false,
                 stop_session: false,
             };
         }
     };
-    if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
-        let msg = "Nothing is playing right now — call play_pattern first before calling sleep.".to_string();
-        return SleepOutcome::Completed {
-            ok: false,
+
+    // Hold-only call (no `code`) requires active playback and a positive hold duration.
+    if played_msg.is_none() {
+        if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
+            let msg =
+                "Nothing is playing right now — pass a Strudel expression in `code` to start playback.".to_string();
+            return PlayOutcome::Completed {
+                ok: false,
+                output: msg.clone(),
+                summary: msg,
+                slept: false,
+                stop_session: false,
+            };
+        }
+        if explicit_hold_bars == Some(0) || explicit_hold_secs.is_some_and(|s| s <= 0.0) {
+            let msg = "Pass `code` to play a pattern, or a positive `hold_bars` to keep the active groove riding."
+                .to_string();
+            return PlayOutcome::Completed {
+                ok: false,
+                output: msg.clone(),
+                summary: msg,
+                slept: false,
+                stop_session: false,
+            };
+        }
+    }
+
+    let auto_evolve = pre_state.get("autoEvolve").and_then(Value::as_bool).unwrap_or(true);
+    let explicit_zero = explicit_hold_bars == Some(0) || explicit_hold_secs.is_some_and(|s| s <= 0.0);
+    let should_hold = if played_msg.is_none() {
+        true
+    } else if explicit_zero {
+        false
+    } else if explicit_hold_bars.is_some() || explicit_hold_secs.is_some() {
+        true
+    } else {
+        auto_evolve
+    };
+
+    if !should_hold {
+        let msg = played_msg.unwrap_or_else(|| "Played.".to_string());
+        return PlayOutcome::Completed {
+            ok: true,
             output: msg.clone(),
             summary: msg,
             slept: false,
@@ -612,9 +610,8 @@ fn execute_sleep_tool(
         };
     }
 
-    let req_bars = args.get("bars").and_then(Value::as_u64).map(|b| b as u32);
-    let req_secs = args.get("seconds").and_then(Value::as_f64);
-    let note = args.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let req_bars = explicit_hold_bars.filter(|&b| b > 0).map(|b| b as u32);
+    let req_secs = explicit_hold_secs.filter(|&s| s > 0.0);
     let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
 
     let (slept_secs, wake) = control.wait_for(target_secs, |remaining_secs| {
@@ -623,10 +620,10 @@ fn execute_sleep_tool(
     on_event(AgentEvent::SleepDone);
 
     if matches!(wake, WakeReason::Stopped) || control.is_aborted() {
-        return SleepOutcome::Aborted;
+        return PlayOutcome::Aborted;
     }
 
-    let post_state = executor.get_state().unwrap_or(pre_state);
+    let post_state = executor.state_snapshot(true).unwrap_or(pre_state);
     let stop_session = matches!(wake, WakeReason::AutoEvolveDisabled);
     let mut payload = json!({
         "sleptSeconds": (slept_secs * 10.0).round() / 10.0,
@@ -635,8 +632,16 @@ fn execute_sleep_tool(
         "wokenBy": wake.as_str(),
         "state": post_state,
     });
+    if let Some(msg) = &played_msg {
+        payload["played"] = json!(msg);
+    } else {
+        payload["held"] = json!(true);
+    }
     let summary = match &wake {
-        WakeReason::Elapsed => format!("Waited {:.0}s", slept_secs.round()),
+        WakeReason::Elapsed => match &played_msg {
+            Some(m) => format!("{m} · held {:.0}s", slept_secs.round()),
+            None => format!("Held {:.0}s", slept_secs.round()),
+        },
         WakeReason::UserNext => format!("Next requested after {:.0}s", slept_secs.round()),
         WakeReason::UserSteer(msg) => {
             payload["userMessage"] = json!(msg);
@@ -646,152 +651,88 @@ fn execute_sleep_tool(
         WakeReason::Stopped => "Stopped".to_string(),
     };
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
-    SleepOutcome::Completed { ok: true, output: text, summary, slept: true, stop_session }
+    PlayOutcome::Completed { ok: true, output: text, summary, slept: true, stop_session }
 }
 
-fn stamp_prompt_with_clock(user_prompt: &str, executor: &dyn ToolExecutor) -> String {
+/// Stamps the user's message with fresh local clock, playback status, recent set log,
+/// and active Strudel code (when playing or manually edited) so the agent never needs a
+/// separate `get_state` round-trip.
+fn stamp_prompt_with_state(user_prompt: &str, executor: &dyn ToolExecutor) -> String {
     let (hhmm, tod) = local_clock_info();
-    let Ok(st) = executor.get_state() else {
+    let Ok(st) = executor.state_snapshot(true) else {
         return format!("[Local time: {hhmm} ({tod})]\n{user_prompt}");
     };
     let playback = st.get("playbackState").and_then(Value::as_str).unwrap_or("stopped");
     let auto_evolve = st.get("autoEvolve").and_then(Value::as_bool).unwrap_or(true);
     let title = st.get("title").and_then(Value::as_str).unwrap_or("");
     let bpm = st.get("bpm").and_then(Value::as_u64);
-    let elapsed = st.get("clock").and_then(|c| c.get("sessionElapsedSeconds")).and_then(Value::as_u64).unwrap_or(0);
-    let mut header = format!("[Local time: {hhmm} ({tod}) · playback: {playback}");
+    let manual_edit = st.get("manualEditSinceLastTool").and_then(Value::as_bool).unwrap_or(false);
+    let clock = st.get("clock");
+    let elapsed = clock.and_then(|c| c.get("sessionElapsedSeconds")).and_then(Value::as_u64).unwrap_or(0);
+    let pat_bars = clock.and_then(|c| c.get("currentPatternBars")).and_then(Value::as_f64).unwrap_or(0.0);
+
+    let mut out = format!("[Local time: {hhmm} ({tod}) · playback: {playback}");
     if !title.is_empty() && playback != "stopped" {
-        header.push_str(&format!(" \"{title}\""));
+        out.push_str(&format!(" \"{title}\""));
     }
     if let Some(b) = bpm {
-        header.push_str(&format!(" · {b} BPM"));
+        out.push_str(&format!(" · {b} BPM"));
     }
     if elapsed > 0 {
-        header.push_str(&format!(" · set elapsed: {}m {:02}s", elapsed / 60, elapsed % 60));
+        out.push_str(&format!(" · set elapsed: {}m {:02}s", elapsed / 60, elapsed % 60));
     }
-    header.push_str(&format!(" · autoEvolve: {auto_evolve}]"));
-    format!("{header}\n{user_prompt}")
-}
+    if pat_bars >= 1.0 && playback != "stopped" {
+        out.push_str(&format!(" · {:.0} bars played", pat_bars));
+    }
+    out.push_str(&format!(" · autoEvolve: {auto_evolve}]"));
 
-fn execute_tool(name: &str, args: &Value, executor: &dyn ToolExecutor) -> (bool, String, String) {
-    match name {
-        "read_skill" => {
-            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("").trim();
-            if topic.eq_ignore_ascii_case("presets") {
-                let text = format_presets_for_agent();
-                return (true, text, "Loaded built-in preset patterns".to_string());
-            }
-            match find_skill(topic) {
-                Some(skill) => (true, skill.body.to_string(), format!("Read skill: {}", skill.title)),
-                None => (
-                    false,
-                    format!(
-                        "Unknown skill topic \"{topic}\". Available topics:\n{}\n- `presets`: Full Strudel code of built-in verified presets.",
-                        topic_list()
-                    ),
-                    format!("Unknown skill \"{topic}\""),
-                ),
-            }
-        }
-        "get_state" => match executor.get_state() {
-            Ok(val) => {
-                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
-                (true, text, "Checked studio state".to_string())
-            }
-            Err(err) => (false, err.clone(), err),
-        },
-        "play_pattern" => {
-            let Some(code) = args.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                let msg = "play_pattern requires a non-empty `code` string.".to_string();
-                return (false, msg.clone(), msg);
-            };
-            let title = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-            let transition = TransitionKind::parse(args.get("transition").and_then(Value::as_str));
-            let cycles = args.get("cycles").and_then(Value::as_u64).map(|n| n.clamp(1, 32) as u32);
-            match executor.play_pattern(code, title, transition, cycles) {
-                Ok(msg) => (true, msg.clone(), msg),
-                Err(err) => (false, err.clone(), short_line(&err)),
-            }
-        }
-        "queue_set" => {
-            let mode = match args.get("mode").and_then(Value::as_str) {
-                Some("append") => QueueMode::Append,
-                _ => QueueMode::Replace,
-            };
-            let Some(arr) = args.get("sections").and_then(Value::as_array) else {
-                let msg = "queue_set requires a `sections` array of {code, title, minutes?}.".to_string();
-                return (false, msg.clone(), msg);
-            };
-            if arr.is_empty() {
-                let msg = "queue_set requires at least 1 section.".to_string();
-                return (false, msg.clone(), msg);
-            }
-            if arr.len() > MAX_SECTIONS_PER_SET {
-                let msg = format!("queue_set accepts at most {MAX_SECTIONS_PER_SET} sections at once.");
-                return (false, msg.clone(), msg);
-            }
-            let mut sections = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let Some(code) = item.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                else {
-                    let msg = format!("Section {} is missing a non-empty `code` string.", idx + 1);
-                    return (false, msg.clone(), msg);
-                };
-                let title = item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Section {}", idx + 1));
-                let minutes = item.get("minutes").and_then(Value::as_f64).unwrap_or(2.0).clamp(0.5, 15.0);
-                sections.push(SetSectionSpec { code: code.to_string(), title, minutes });
-            }
-            match executor.queue_set(sections, mode) {
-                Ok(msg) => (true, msg.clone(), msg),
-                Err(err) => (false, err.clone(), short_line(&err)),
-            }
-        }
-        "stop" => match executor.stop() {
-            Ok(msg) => (true, msg.clone(), msg),
-            Err(err) => (false, err.clone(), err),
-        },
-        other => {
-            let msg = format!("Unknown tool \"{other}\".");
-            (false, msg.clone(), msg)
+    if let Some(log) = clock.and_then(|c| c.get("setLog")).and_then(Value::as_array)
+        && !log.is_empty()
+    {
+        let items: Vec<String> = log
+            .iter()
+            .filter_map(|entry| {
+                let t = entry.get("title").and_then(Value::as_str)?;
+                let b = entry.get("bpm").and_then(Value::as_u64).unwrap_or(120);
+                let s = entry.get("playedSeconds").and_then(Value::as_u64).unwrap_or(0);
+                Some(format!("{t} ({b} BPM, {s}s)"))
+            })
+            .collect();
+        if !items.is_empty() {
+            out.push_str(&format!("\nRecent set: {}", items.join(" -> ")));
         }
     }
+
+    if manual_edit {
+        out.push_str("\nNote: Listener manually edited the active pattern — evolve from their code below.");
+    }
+
+    if (playback != "stopped" || manual_edit)
+        && let Some(code) = st.get("activeCode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        out.push_str(&format!("\nActive code:\n```js\n{code}\n```"));
+    }
+
+    out.push('\n');
+    out.push_str(user_prompt);
+    out
 }
 
 fn summarize_tool_call(name: &str, args: &Value) -> String {
-    match name {
-        "read_skill" => {
-            let topic = args.get("topic").and_then(Value::as_str).unwrap_or("?");
-            format!("read_skill({topic})")
-        }
-        "get_state" => "get_state()".to_string(),
-        "play_pattern" => {
-            let title = args.get("title").and_then(Value::as_str).unwrap_or("pattern");
-            let tr = args.get("transition").and_then(Value::as_str).unwrap_or("blend");
-            format!("play_pattern(\"{title}\", {tr})")
-        }
-        "sleep" => {
-            if let Some(bars) = args.get("bars").and_then(Value::as_u64) {
-                format!("sleep({bars} bars)")
-            } else if let Some(secs) = args.get("seconds").and_then(Value::as_f64) {
-                format!("sleep({:.0}s)", secs.round())
-            } else {
-                "sleep()".to_string()
-            }
-        }
-        "queue_set" => {
-            let count = args.get("sections").and_then(Value::as_array).map_or(0, Vec::len);
-            let mode = args.get("mode").and_then(Value::as_str).unwrap_or("replace");
-            format!("queue_set({count} sections, {mode})")
-        }
-        "stop" => "stop()".to_string(),
-        _ => format!("{name}()"),
+    if name != "play" {
+        return format!("{name}()");
     }
+    let has_code = args.get("code").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let hold_bars = args.get("hold_bars").or_else(|| args.get("bars")).and_then(Value::as_u64);
+    if !has_code {
+        return match hold_bars {
+            Some(b) if b > 0 => format!("play(hold {b} bars)"),
+            _ => "play(hold)".to_string(),
+        };
+    }
+    let title = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("pattern");
+    let tr = args.get("transition").and_then(Value::as_str).unwrap_or("blend");
+    format!("play(\"{title}\", {tr})")
 }
 
 fn short_line(text: &str) -> String {
@@ -1066,17 +1007,16 @@ fn extract_http_error(body: &str, status: u16) -> String {
 
 fn history_char_budget(context_tokens: u64) -> usize {
     let ctx = if context_tokens == 0 { 32_768 } else { context_tokens } as usize;
-    let system_tokens = SYSTEM_PROMPT.len().div_ceil(3) + 600;
+    let system_tokens = SYSTEM_PROMPT.len().div_ceil(3) + 400;
     let reply_reserve = (ctx / 5).clamp(1_024, 6_144);
     ctx.saturating_sub(system_tokens + reply_reserve).max(2_048).saturating_mul(3)
 }
 
 /// Compacts long live DJ sessions so KV context stays lean across dozens of transitions:
-/// 1. Replaces older oversized `read_skill` / `sleep` tool outputs with compact stubs.
+/// 1. Replaces older oversized `play` wake payloads with compact stubs.
 /// 2. Drops oldest complete assistant/tool exchanges when total serialized size exceeds `budget`,
 ///    always keeping the initial user vibe and the newest exchanges intact.
 fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
-    // Stub old oversized skill docs once newer tool turns have landed.
     if history.len() > 6 {
         let cutoff = history.len() - 6;
         for msg in &mut history[..cutoff] {
@@ -1092,8 +1032,6 @@ fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
 
     let total_chars = |msgs: &[Value]| -> usize { msgs.iter().map(|m| m.to_string().len()).sum() };
     while history.len() > 4 && total_chars(history) > budget {
-        // Prefer dropping at the next user boundary if multiple turns exist; otherwise drop the
-        // oldest assistant(tool_calls) + matching tool responses after index 0 (keeping initial prompt).
         if let Some(next_user) = history.iter().skip(1).position(|m| m["role"] == "user") {
             history.drain(..next_user + 1);
         } else if history[1]["role"] == "assistant" {
@@ -1162,14 +1100,44 @@ mod tests {
 
     struct FakeStudio {
         reject_first_play: AtomicBool,
+        auto_evolve: bool,
+        playing: AtomicBool,
+        manual_edit: AtomicBool,
+        active_code: Mutex<String>,
         played: Mutex<Vec<String>>,
-        queued: Mutex<Vec<(QueueMode, usize)>>,
+    }
+
+    impl FakeStudio {
+        fn new(reject_first_play: bool, auto_evolve: bool) -> Self {
+            Self {
+                reject_first_play: AtomicBool::new(reject_first_play),
+                auto_evolve,
+                playing: AtomicBool::new(false),
+                manual_edit: AtomicBool::new(false),
+                active_code: Mutex::new(String::new()),
+                played: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl ToolExecutor for FakeStudio {
-        fn get_state(&self) -> Result<Value, String> {
-            Ok(json!({ "playbackState": "stopped", "title": "Warehouse 4AM", "bpm": 130 }))
+        fn state_snapshot(&self, clear_manual_edit: bool) -> Result<Value, String> {
+            let manual = if clear_manual_edit {
+                self.manual_edit.swap(false, Ordering::SeqCst)
+            } else {
+                self.manual_edit.load(Ordering::SeqCst)
+            };
+            Ok(json!({
+                "playbackState": if self.playing.load(Ordering::Relaxed) { "playing" } else { "stopped" },
+                "title": "Warehouse 4AM",
+                "bpm": 132,
+                "activeCode": self.active_code.lock().unwrap().clone(),
+                "autoEvolve": self.auto_evolve,
+                "manualEditSinceLastTool": manual,
+                "clock": { "beatsPerBar": 4, "sessionElapsedSeconds": 12, "currentPatternBars": 8.0 }
+            }))
         }
+
         fn play_pattern(
             &self,
             code: &str,
@@ -1180,21 +1148,23 @@ mod tests {
             if self.reject_first_play.swap(false, Ordering::SeqCst) {
                 return Err("Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?)".to_string());
             }
+            self.playing.store(true, Ordering::Relaxed);
+            *self.active_code.lock().unwrap() = code.to_string();
             self.played.lock().unwrap().push(code.to_string());
             Ok(format!("Playing \"{}\".", title.unwrap_or("Untitled")))
-        }
-        fn queue_set(&self, sections: Vec<SetSectionSpec>, mode: QueueMode) -> Result<String, String> {
-            let count = sections.len();
-            self.queued.lock().unwrap().push((mode, count));
-            Ok(format!("Queued {count} sections."))
-        }
-        fn stop(&self) -> Result<String, String> {
-            Ok("Stopped.".to_string())
         }
     }
 
     #[test]
-    fn agent_reads_skill_repairs_rejected_sound_and_plays_over_sse() {
+    fn dj_tools_exposes_only_single_play_tool() {
+        let tools = dj_tools();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["function"]["name"], "play");
+    }
+
+    #[test]
+    fn agent_repairs_rejected_sound_and_plays_over_sse() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let handle = std::thread::spawn(move || {
@@ -1206,10 +1176,10 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
             );
 
-            // 2. Round 1: read_skill(genres)
+            // 2. Round 1: play with typo -> rejected immediately with zero sleep
             let req = server.recv().unwrap();
             let sse1 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_skill\",\"arguments\":\"{\\\"topic\\\":\\\"genres\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtoth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             let _ = req.respond(
@@ -1217,10 +1187,10 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
 
-            // 3. Round 2: play_pattern with typo -> rejected by studio
+            // 3. Round 2: fixed play -> accepted (autoEvolve is false so returns immediately)
             let req = server.recv().unwrap();
             let sse2 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtoth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             let _ = req.respond(
@@ -1228,25 +1198,14 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
 
-            // 4. Round 3: fixed play_pattern -> accepted
+            // 4. Round 3: final concise commentary with <think> block
             let req = server.recv().unwrap();
             let sse3 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c3\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
-                "data: [DONE]\n\n"
-            );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse3)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
-
-            // 5. Round 4: final concise commentary with <think> block
-            let req = server.recv().unwrap();
-            let sse4 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"<think>Fixed typo.</think>Dropping Acid Test at 132 BPM.\"}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             let _ = req.respond(
-                tiny_http::Response::from_string(sse4)
+                tiny_http::Response::from_string(sse3)
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
         });
@@ -1254,11 +1213,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
             .with_explicit_url(format!("http://{addr}"));
-        let studio = FakeStudio {
-            reject_first_play: AtomicBool::new(true),
-            played: Mutex::new(Vec::new()),
-            queued: Mutex::new(Vec::new()),
-        };
+        let studio = FakeStudio::new(true, false);
         let control = SessionControl::with_sleep_scale(0.005);
         let mut events = Vec::new();
         run_turn(&loc, Vec::new(), "Play acid techno", &studio, &control, &mut |ev| events.push(ev));
@@ -1270,7 +1225,7 @@ mod tests {
     }
 
     #[test]
-    fn live_dj_sleep_wakes_on_steer_and_evolves_pattern() {
+    fn live_dj_play_holds_wakes_on_steer_and_evolves_in_one_tool_per_section() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let control = SessionControl::with_sleep_scale(0.05);
@@ -1285,10 +1240,10 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
             );
 
-            // 2. Round 1: play opening pattern
+            // 2. Round 1: play opening pattern (omit hold_bars; autoEvolve=true defaults to 16 bars!)
             let req = server.recv().unwrap();
             let sse1 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Opening\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Opening\\\",\\\"note\\\":\\\"Groove settling\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             let _ = req.respond(
@@ -1296,10 +1251,14 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
 
-            // 3. Round 2: sleep 16 bars (will be woken early by steer)
-            let req = server.recv().unwrap();
+            // 3. Round 2: inspect tool result (must carry user_steer & userMessage) and play evolved acid pattern with hold_bars: 0
+            let mut req = server.recv().unwrap();
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            assert!(body.contains("user_steer"), "play wake result should report user_steer: {body}");
+            assert!(body.contains("more acid now"), "play wake result should carry steer prompt: {body}");
             let sse2 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"sleep\",\"arguments\":\"{\\\"bars\\\":16,\\\"note\\\":\\\"Groove settling\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\"), note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Acid Lift\\\",\\\"transition\\\":\\\"blend\\\",\\\"hold_bars\\\":0}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             let _ = req.respond(
@@ -1307,74 +1266,26 @@ mod tests {
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
 
-            // 4. Round 3: inspect tool result (must carry user_steer & userMessage) and play evolved acid pattern
-            let mut req = server.recv().unwrap();
-            let mut body = String::new();
-            let _ = req.as_reader().read_to_string(&mut body);
-            assert!(body.contains("user_steer"), "sleep tool result should report user_steer: {body}");
-            assert!(body.contains("more acid now"), "sleep tool result should carry steer prompt: {body}");
-            let sse3 = concat!(
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c3\",\"function\":{\"name\":\"play_pattern\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\"), note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Acid Lift\\\",\\\"transition\\\":\\\"blend\\\"}\"}}]}}]}\n\n",
-                "data: [DONE]\n\n"
-            );
+            // 4. Round 3: wrap up
+            let req = server.recv().unwrap();
+            let sse3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Dropped Acid Lift.\"}}]}\n\ndata: [DONE]\n\n";
             let _ = req.respond(
                 tiny_http::Response::from_string(sse3)
                     .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
             );
-
-            // 5. Round 4: wrap up
-            let req = server.recv().unwrap();
-            let sse4 = "data: {\"choices\":[{\"delta\":{\"content\":\"Dropped Acid Lift.\"}}]}\n\ndata: [DONE]\n\n";
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse4)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
         });
-
-        struct PlayingStudio {
-            playing: AtomicBool,
-            played: Mutex<Vec<String>>,
-        }
-        impl ToolExecutor for PlayingStudio {
-            fn get_state(&self) -> Result<Value, String> {
-                Ok(json!({
-                    "playbackState": if self.playing.load(Ordering::Relaxed) { "playing" } else { "stopped" },
-                    "title": "Opening",
-                    "bpm": 132,
-                    "autoEvolve": true,
-                    "clock": { "beatsPerBar": 4, "sessionElapsedSeconds": 12 }
-                }))
-            }
-            fn play_pattern(
-                &self,
-                code: &str,
-                title: Option<&str>,
-                _: TransitionKind,
-                _: Option<u32>,
-            ) -> Result<String, String> {
-                self.playing.store(true, Ordering::Relaxed);
-                self.played.lock().unwrap().push(format!("{}: {code}", title.unwrap_or("")));
-                Ok(format!("Playing \"{}\".", title.unwrap_or("")))
-            }
-            fn queue_set(&self, _: Vec<SetSectionSpec>, _: QueueMode) -> Result<String, String> {
-                Ok("Queued.".into())
-            }
-            fn stop(&self) -> Result<String, String> {
-                Ok("Stopped.".into())
-            }
-        }
 
         let dir = TempDir::new().unwrap();
         let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
             .with_explicit_url(format!("http://{addr}"));
-        let studio = PlayingStudio { playing: AtomicBool::new(false), played: Mutex::new(Vec::new()) };
+        let studio = FakeStudio::new(false, true);
 
         let mut steered = false;
         let mut saw_sleep_tick = false;
         run_turn(&loc, Vec::new(), "Start warehouse techno", &studio, &control, &mut |ev| {
             if let AgentEvent::SleepTick { bars, .. } = ev {
                 saw_sleep_tick = true;
-                assert_eq!(bars, Some(16));
+                assert_eq!(bars, Some(DEFAULT_SLEEP_BARS));
                 if !steered {
                     steered = true;
                     control_for_steer.steer("more acid now");
@@ -1385,20 +1296,54 @@ mod tests {
         assert!(saw_sleep_tick);
         let played = studio.played.lock().unwrap();
         assert_eq!(played.len(), 2);
-        assert!(played[0].starts_with("Opening:"));
-        assert!(played[1].starts_with("Acid Lift:"));
+        assert!(played[0].contains("bd*4"));
+        assert!(played[1].contains("sawtooth"));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn play_without_code_holds_active_groove_and_errors_when_stopped() {
+        let studio = FakeStudio::new(false, true);
+        let control = SessionControl::with_sleep_scale(0.005);
+
+        // When stopped, omitting `code` returns a clear error.
+        let out = execute_play_tool(&json!({ "hold_bars": 8 }), &studio, &control, &mut |_| {});
+        assert!(matches!(out, PlayOutcome::Completed { ok: false, slept: false, .. }));
+
+        // Once playing, omitting `code` holds without mutating active playback.
+        studio.playing.store(true, Ordering::Relaxed);
+        *studio.active_code.lock().unwrap() = "s(\"bd*4\").cpm(132/4)".to_string();
+        let out = execute_play_tool(&json!({ "hold_bars": 8, "note": "Keep riding" }), &studio, &control, &mut |_| {});
+        match out {
+            PlayOutcome::Completed { ok, slept, output, .. } => {
+                assert!(ok && slept);
+                assert!(output.contains("\"held\": true"));
+                assert!(studio.played.lock().unwrap().is_empty());
+            }
+            PlayOutcome::Aborted => panic!("unexpected abort"),
+        }
+    }
+
+    #[test]
+    fn stamp_prompt_includes_active_code_and_consumes_manual_edit_flag() {
+        let studio = FakeStudio::new(false, true);
+        studio.playing.store(true, Ordering::Relaxed);
+        studio.manual_edit.store(true, Ordering::SeqCst);
+        *studio.active_code.lock().unwrap() = "stack(s(\"bd*4\")).cpm(132/4)".to_string();
+
+        let stamped = stamp_prompt_with_state("More acid", &studio);
+        assert!(stamped.contains("Active code:"));
+        assert!(stamped.contains("stack(s(\"bd*4\")).cpm(132/4)"));
+        assert!(stamped.contains("manually edited"));
+        // Flag was consumed once stamped into the prompt.
+        assert!(!studio.manual_edit.load(Ordering::SeqCst));
     }
 
     #[test]
     fn missing_local_model_emits_model_unavailable_event() {
         let dir = TempDir::new().unwrap();
         let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/false".to_string());
-        let studio = FakeStudio {
-            reject_first_play: AtomicBool::new(false),
-            played: Mutex::new(Vec::new()),
-            queued: Mutex::new(Vec::new()),
-        };
+        let studio = FakeStudio::new(false, true);
         let control = SessionControl::with_sleep_scale(0.01);
         let mut unavailable = false;
         run_turn(&loc, Vec::new(), "Play dub techno", &studio, &control, &mut |ev| {
@@ -1410,17 +1355,17 @@ mod tests {
     }
 
     #[test]
-    fn compact_session_history_shrinks_old_skills_and_preserves_initial_prompt() {
+    fn compact_session_history_shrinks_old_outputs_and_preserves_initial_prompt() {
         let mut history = vec![
             json!({ "role": "user", "content": "Dark warehouse techno" }),
-            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "read_skill", "arguments": "{\"topic\":\"genres\"}" } }] }),
-            json!({ "role": "tool", "tool_call_id": "c1", "content": format!("# Genres\n{}", "x".repeat(4000)) }),
-            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "play_pattern", "arguments": "{}" } }] }),
-            json!({ "role": "tool", "tool_call_id": "c2", "content": "Playing 1" }),
-            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c3", "type": "function", "function": { "name": "sleep", "arguments": "{}" } }] }),
-            json!({ "role": "tool", "tool_call_id": "c3", "content": "Slept 30s" }),
-            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c4", "type": "function", "function": { "name": "play_pattern", "arguments": "{}" } }] }),
-            json!({ "role": "tool", "tool_call_id": "c4", "content": "Playing 2" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": format!("{{\"played\":\"1\",\"state\":\"{}\"}}", "x".repeat(4000)) }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c2", "content": "Playing 2" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c3", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "Playing 3" }),
+            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c4", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": "c4", "content": "Playing 4" }),
         ];
         compact_session_history(&mut history, 1200);
         assert_eq!(history[0]["content"], "Dark warehouse techno");
@@ -1436,7 +1381,7 @@ mod tests {
             patterns: Mutex<Vec<(String, String)>>,
         }
         impl ToolExecutor for CaptureStudio {
-            fn get_state(&self) -> Result<Value, String> {
+            fn state_snapshot(&self, _clear_manual_edit: bool) -> Result<Value, String> {
                 let n = self.patterns.lock().unwrap().len();
                 Ok(json!({
                     "playbackState": if self.playing.load(Ordering::Relaxed) { "playing" } else { "stopped" },
@@ -1466,17 +1411,6 @@ mod tests {
                 self.patterns.lock().unwrap().push((title.unwrap_or("Untitled").into(), code.into()));
                 Ok(format!("Playing \"{}\".", title.unwrap_or("Untitled")))
             }
-            fn queue_set(&self, sections: Vec<SetSectionSpec>, _mode: QueueMode) -> Result<String, String> {
-                self.playing.store(true, Ordering::Relaxed);
-                let mut g = self.patterns.lock().unwrap();
-                for s in &sections {
-                    g.push((s.title.clone(), s.code.clone()));
-                }
-                Ok(format!("Queued {} sections.", sections.len()))
-            }
-            fn stop(&self) -> Result<String, String> {
-                Ok("Stopped.".into())
-            }
         }
 
         let loc = ModelLocator::from_env();
@@ -1489,7 +1423,7 @@ mod tests {
         run_turn(
             &loc,
             Vec::new(),
-            "DJ a 132 BPM dark warehouse acid techno session: play an opening pattern, sleep 16 bars, then blend into an evolved acid lift.",
+            "DJ a 132 BPM dark warehouse acid techno session: play an opening pattern holding 16 bars, then blend into an evolved acid lift.",
             &studio,
             &control,
             &mut |ev| match ev {
@@ -1516,6 +1450,6 @@ mod tests {
             eprintln!("--- {title} ---\n{code}\n");
         }
         assert!(pats.len() >= 2, "live local model should play opening and evolved pattern (got {})", pats.len());
-        assert!(sleeps_seen >= 1, "live local model should pace with sleep() between transitions");
+        assert!(sleeps_seen >= 1, "live local model should hold between transitions");
     }
 }

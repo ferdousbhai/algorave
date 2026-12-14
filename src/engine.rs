@@ -291,12 +291,18 @@ impl AudioEngine {
                     snap.cycle += 1.0;
                 }
                 let snap = self.state.borrow();
+                let cycle = snap.cycle;
                 (self.on_event)(EngineEvent::State {
                     playback: PlaybackState::Playing,
                     active_code: snap.active_code.clone(),
                     error: None,
-                    cycle: snap.cycle,
+                    cycle,
                 });
+                // Emit deterministic silent visual frames so QA screenshots show the settled
+                // harmonic spectrum, peak-hold glints, and oscilloscope without an AudioContext.
+                for step in [0.0, 0.2, 0.4] {
+                    (self.on_event)(EngineEvent::Frame(deterministic_qa_frame(cycle + step)));
+                }
                 cb(Ok(()));
             }
             EngineMode::WebKit { .. } => {
@@ -461,6 +467,31 @@ fn handle_js_message(
         }
         _ => {}
     }
+}
+
+/// Generates a deterministic silent telemetry frame for `--features qa` screenshots.
+fn deterministic_qa_frame(cycle: f64) -> AudioFrame {
+    let phase = cycle * 1.37;
+    let spectrum: Vec<u8> = (0..48)
+        .map(|i| {
+            let u = f64::from(i) / 47.0;
+            let bass = (-((u - 0.14) / 0.13).powi(2)).exp() * 0.92;
+            let mid = (-((u - 0.44) / 0.18).powi(2)).exp() * 0.72;
+            let air = (-((u - 0.76) / 0.15).powi(2)).exp() * 0.48;
+            let ripple = 0.82 + 0.18 * (f64::from(i) * 0.65 + phase).sin();
+            ((bass + mid + air) * ripple * 240.0).clamp(14.0, 255.0) as u8
+        })
+        .collect();
+    let waveform: Vec<u8> = (0..64)
+        .map(|i| {
+            let t = f64::from(i) / 63.0 * std::f64::consts::TAU;
+            let v = 0.52 * (t * 2.0 + phase).sin()
+                + 0.28 * (t * 5.0 - phase * 1.4).sin()
+                + 0.16 * (t * 9.0 + phase * 0.7).cos();
+            (128.0 + v * 96.0).clamp(0.0, 255.0) as u8
+        })
+        .collect();
+    AudioFrame { spectrum, waveform, cycle, ranges: Vec::new() }
 }
 
 /// Deterministic silent validator used under `--features qa` so Broadway QA tests

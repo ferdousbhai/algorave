@@ -159,6 +159,19 @@ describe("skills/genres.md blueprints", () => {
   });
 });
 
+describe("skills.rs SYSTEM_PROMPT idioms", () => {
+  const rs = readFileSync(path.join(ROOT, "src/skills.rs"), "utf8");
+  const blocks = extractJsBlocks(rs);
+
+  it("contains all 5 verified inline reference idioms", () => {
+    expect(blocks.length).toBe(5);
+  });
+
+  it.each(blocks)("$label evaluates, passes sound audit, and crossfades", ({ label, code }) => {
+    assertValidAndAudited(label, code);
+  });
+});
+
 describe("algorave expanded vocabulary & safety", () => {
   it("evaluates Strudel 1.3 algorave idioms cleanly", () => {
     const snippets: readonly [string, string][] = [

@@ -166,36 +166,6 @@
   letter-spacing: 0.16em;
 }
 
-.queue-strip {
-  background: transparent;
-  border: none;
-  border-bottom: 1px solid alpha(@om_text, 0.06);
-  padding: 0 0 8px 0;
-}
-
-.queue-chip {
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  color: @om_dim_text;
-  font-size: 0.84em;
-  min-height: 24px;
-  padding: 3px 2px;
-  margin-right: 16px;
-}
-
-.queue-chip:hover {
-  background: transparent;
-  color: @om_text;
-}
-
-.queue-chip.current {
-  background: transparent;
-  color: @om_text;
-  font-weight: 600;
-  box-shadow: inset 0 -2px @om_accent;
-}
-
 .editor-frame {
   border: none;
   background: transparent;

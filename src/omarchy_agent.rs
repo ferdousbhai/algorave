@@ -363,7 +363,6 @@ Control playback exclusively through `{bin}` shell commands (all output JSON):
 - `{bin} state` (live active code, BPM, local clock, elapsed seconds, bars played, setLog)
 - `{bin} play --title "NAME" --transition blend|handoff|cut -` (pipe pure Strudel code on stdin; validates against live sound registry and plays immediately)
 - `{bin} sleep --bars 16 --note "Short cue"` (let the groove breathe in real time; wakes early with `wokenBy` and `userMessage` if the listener steers or clicks Next)
-- `{bin} queue --mode replace|append -` (pipe JSON `[{{"title","code","minutes"}}]` for a pre-planned setlist)
 - `{bin} stop` (silence playback)
 
 Rules:
@@ -673,7 +672,7 @@ fn format_cli_tool_label(name: &str, input: Option<&Value>) -> String {
 }
 
 fn summarize_algorave_cmd(cmd: &str) -> String {
-    for sub in ["guide", "state", "play", "sleep", "queue", "validate", "stop"] {
+    for sub in ["guide", "state", "play", "sleep", "validate", "stop"] {
         if cmd.contains(&format!("algorave {sub}")) || cmd.contains(&format!("algorave\" {sub}")) {
             return format!("algorave {sub}");
         }

@@ -7,8 +7,8 @@ Native [Omarchy](https://omarchy.org) live-coding music studio built with Rust, 
 - **Native Omarchy window**: Plain GTK 4 with `omui` (zero libadwaita). Live-follows Omarchy themes (`colors.toml`, light and dark), Hyprland `decoration:rounding`, and Omarchy's language settings.
 - **Zero-friction Strudel Web Audio**: Embedded Strudel 1.3 + Superdough 1.4 audio engine running over a local `algorave://app/` scheme with no open ports and no browser autoplay click gate. Commit-pinned sample manifests are bundled offline, and audio samples cache atomically to `~/.cache/algorave/samples/`.
 - **Time-aware local AI DJ + Omarchy default fallback**: Uses your local OpenAI-compatible model by default when available (`ALGORAVE_LLM_URL` -> `omarchy-local-ai` -> `LLAMA_BASE_URL` -> `http://127.0.0.1:9931` Inkling 2 Mini -> `http://127.0.0.1:8080`). If no local model is running, Algorave automatically falls back to your configured default Omarchy agent (`omarchy default agent` — `agy`, `claude`, `codex`, `opencode`, or `pi`), driving the studio live over the `algorave` CLI + private Unix socket. If neither is configured, prompts and vibes calmly match and play built-in curated presets offline.
-- **Minimalist tools + built-in Strudel skills**: The local DJ uses six lean tools (`read_skill`, `get_state`, `play_pattern`, `sleep`, `queue_set`, `stop`) backed by four embedded Strudel & Algorave guides (`vocabulary`, `composition`, `genres`, `transitions`) plus real-engine sound-registry auditing so unknown sound names are caught and repaired before playback.
-- **Live time-aware DJ sessions**: Every state snapshot carries local wall-clock time, time-of-day, session elapsed time, bars played, and recent set timeline. Both the local model and fallback/external agents play a pattern, let it breathe with `sleep(bars | seconds)` (showing a live countdown and **Next now** wake button), react immediately when you steer or nudge mid-sleep, and crossfade smoothly across a long session.
+- **Single minimalist tool + KV-cached Strudel craft**: The local DJ uses a single `play` tool (validate + play/crossfade + optional real-time musical hold) backed by a compact verified Strudel cheat sheet in its KV-cached system prompt so music starts on Round 1 with zero lookup round-trips, plus real-engine sound-registry auditing so unknown sound names are caught and repaired before playback. Full Strudel craft guides remain embedded in the studio (`F2`) and CLI (`algorave guide`).
+- **Live time-aware DJ sessions**: Every turn stamp and wake-up snapshot carries local wall-clock time, time-of-day, session elapsed time, bars played, recent set timeline, and active code. Both the local model (`play` with `hold_bars`) and fallback/external agents (`algorave play` + `algorave sleep`) play a pattern, let it breathe with a live countdown and **Next now** wake button, react immediately when you steer or edit code mid-hold, and crossfade smoothly across a long session.
 - **External agent CLI & skill**: Install the built-in skill (`algorave skill install`) so any coding agent harness (Antigravity, Claude Code, Codex, Ghost, OpenCode, Pi) can also DJ live directly through the `algorave` CLI.
 - **Live visuals and controls**: Native Cairo oscilloscope + mirrored FFT spectrum visualizer, live beat-synchronized token highlighting in the Strudel editor, one-click steering nudges (`Evolve`, `Build Up`, `Drop`, `Breakdown`, `More Acid`, `Half-Time`, `Ambient Out`), zero-sample Rain/Brown/Pink/White ambient noise layers, and local pattern library + `.strudel` export.
 
@@ -29,7 +29,7 @@ algorave guide genres                                   # read built-in Strudel 
 algorave presets                                        # list curated vibes & presets as JSON (offline)
 algorave play --title "Opening" --transition cut 'CODE' # validate & play/crossfade (or stdin via -)
 algorave sleep --bars 16 --note "Locking in the groove" # real-time wait; wakes early on listener steer/skip
-algorave stop                                           # silence playback and clear queue
+algorave stop                                           # silence playback
 ```
 
 ## Install
@@ -76,7 +76,6 @@ bin/check
 |---|---|
 | `Ctrl+Return` | Play or apply pattern |
 | `Ctrl+.` | Stop playback |
-| `Ctrl+N` | Skip to next queued section |
 | `Ctrl+E` | Evolve set with local AI now |
 | `Ctrl+L` | Focus DJ prompt |
 | `Ctrl+B` | Toggle sidebar |
