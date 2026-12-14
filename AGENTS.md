@@ -1,0 +1,40 @@
+# algorave
+
+Native Omarchy live-coding algorave studio built with Rust (edition 2024), plain GTK 4 + pinned `omui` v0.7.1 (zero libadwaita), an embedded WebKitGTK 6 Strudel/Superdough Web Audio engine (`algorave://app/`), and a built-in continuous local AI DJ agent (same discovery and streaming tool-loop pattern as Ghost and Lastbook).
+
+## Codebase Index
+
+| Path | Owns |
+|---|---|
+| `engine/` | Self-contained Strudel 1.3 + Superdough 1.4 + Acorn safe AST evaluator (`safe-strudel.ts`), sound registry audit (`validation.ts`), cycle-aligned `xfade` transitions (`transitions.ts`), FFT spectrum sampler, zero-sample ambient layers, and Vite same-origin AudioWorklet extraction (`engine/dist/`). |
+| `data/manifests/` | Commit-pinned Strudel sample manifests (`dirt.json`, `machines.json`, `piano.json`, `aliases.json`) embedded in the binary for instant offline sound auditing. |
+| `data/presets.json` | Curated AI DJ vibe suggestions and 13 real-engine-verified instant-play Strudel presets. |
+| `src/skills/` | Built-in Strudel & Algorave skills (`vocabulary.md`, `composition.md`, `genres.md`, `transitions.md`) embedded via `src/skills.rs` and read by the local AI DJ via `read_skill(topic)`. |
+| `src/model.rs` | Local OpenAI-compatible model discovery (`ALGORAVE_LLM_URL` -> `omarchy-local-ai` with `start`/`hold` -> `LLAMA_BASE_URL` -> `127.0.0.1:9931` -> `127.0.0.1:8080`, skipping decision-only servers). |
+| `src/agent.rs` | Pure-Rust streaming SSE `/chat/completions` multi-round DJ agent with 5 minimalist tools (`read_skill`, `get_state`, `play_pattern`, `queue_set`, `stop`), Inkling `reasoning_effort` calibration, `<think>` splitting, and context trimming. |
+| `src/samples.rs` | `algorave://app/` asset & sample server with strict path sanitization and atomic disk caching under `$XDG_CACHE_HOME/algorave/samples/`. |
+| `src/engine.rs` | Hidden `webkit6::WebView` Strudel audio host (`register_uri_scheme_as_secure`, `media_playback_requires_user_gesture = false`) + silent deterministic fake under `--features qa`. |
+| `src/store.rs` | Atomic JSON persistence for saved patterns (`library.json`) and studio settings (`session.json`). |
+| `src/ui/` | Native GTK 4 + `omui` studio (`mod.rs`), Cairo FFT/waveform visualizer (`visualizer.rs`), and syntax/beat-highlighted Strudel editor (`editor.rs`). |
+| `src/i18n/en.json` | Complete UI string catalog verified by `omui::i18n::CatalogCheck`. |
+| `dev/` | Headless Broadway QA runner (`qa.sh`), mock local OpenAI SSE server (`fake-llm.py`), and scripted UI tour (`qa/tour.jsonl`). |
+| `packaging/` | Arch `PKGBUILD`, `.desktop` entry, and SVG icon. |
+
+## Verification
+
+```sh
+bin/check
+```
+
+Runs:
+1. `engine/` TypeScript typecheck + Vitest real-engine suite (verifies every preset and every `src/skills/genres.md` blueprint against `@strudel/core` + `data/manifests/`).
+2. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+3. `cargo test` (unit tests, mock SSE agent tests, sample cache tests, `CatalogCheck`, shortcut parity).
+4. `dev/qa.sh` (headless Broadway GTK 4 QA with `WEBKIT_DISABLE_DMABUF_RENDERER=1`, zero sound, zero desktop windows).
+
+## Invariants
+
+- **Never make sound or open desktop windows in tests**: QA builds use `--features qa` (silent deterministic validator) over private Broadway via `omui`'s `dev/qa.sh`.
+- **Single source of truth for shortcuts**: `src/ui/mod.rs::SHORTCUT_SECTIONS` must match the Keyboard Shortcuts table in `README.md` (enforced by test).
+- **Every preset and skill example must evaluate cleanly**: updating `data/presets.json` or `src/skills/genres.md` must keep `cd engine && pnpm test` green.
+- **Rebuild `engine/dist/` after changing `engine/src/`**: run `cd engine && pnpm run build` so `include_bytes!()` embeds the latest bundle.

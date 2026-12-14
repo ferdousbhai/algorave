@@ -1,0 +1,165 @@
+/* Algorave stylesheet: strictly uses omui @om_* palette tokens and var(--om-radius*)
+   so every light and dark Omarchy theme and Hyprland rounding setting flows through live. */
+
+.model-pill {
+  padding: 3px 9px;
+  border-radius: var(--om-radius-small);
+  border: 1px solid @om_border;
+  background-color: @om_surface;
+  font-size: 0.85em;
+}
+
+.model-pill.ok {
+  border-color: alpha(@om_success, 0.55);
+  color: @om_success;
+}
+
+.model-pill.missing {
+  border-color: alpha(@om_warning, 0.55);
+  color: @om_warning;
+}
+
+.title-entry {
+  min-width: 180px;
+  font-weight: 600;
+}
+
+.bpm-pill {
+  padding: 2px 8px;
+  border-radius: var(--om-radius-small);
+  background-color: alpha(@om_accent, 0.14);
+  color: @om_accent;
+  font-weight: 600;
+  font-size: 0.85em;
+}
+
+.sidebar-pane {
+  padding: 8px;
+}
+
+.sidebar-tabs {
+  margin-bottom: 6px;
+}
+
+.sidebar-tabs button {
+  padding: 4px 8px;
+  font-size: 0.88em;
+}
+
+.sidebar-tabs button.active-tab {
+  background-color: alpha(@om_accent, 0.18);
+  color: @om_accent;
+  border-color: alpha(@om_accent, 0.45);
+}
+
+.preset-row {
+  padding: 8px 10px;
+  border-radius: var(--om-radius-small);
+}
+
+.preset-title {
+  font-weight: 600;
+}
+
+.preset-meta {
+  font-size: 0.82em;
+}
+
+.stage-pane {
+  padding: 10px 12px 12px 12px;
+}
+
+.visualizer-card {
+  background-color: @om_surface;
+  border: 1px solid @om_border;
+  border-radius: var(--om-radius);
+  padding: 6px 8px 4px 8px;
+}
+
+.visualizer-bar {
+  padding: 0 4px 4px 4px;
+}
+
+.vis-status {
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.queue-strip {
+  background-color: @om_surface;
+  border: 1px solid @om_border;
+  border-radius: var(--om-radius);
+  padding: 6px 10px;
+}
+
+.queue-chip {
+  padding: 2px 8px;
+  border-radius: var(--om-radius-small);
+  border: 1px solid @om_border;
+  font-size: 0.85em;
+}
+
+.queue-chip.current {
+  background-color: @om_accent;
+  color: @om_accent_fg;
+  border-color: @om_accent;
+  font-weight: 600;
+}
+
+.editor-frame {
+  border: 1px solid @om_border;
+  border-radius: var(--om-radius);
+  background-color: @om_surface;
+}
+
+.pattern-editor,
+.pattern-editor text {
+  background-color: @om_surface;
+  color: @om_text;
+  font-size: 0.98em;
+}
+
+.dj-console {
+  background-color: @om_surface;
+  border: 1px solid @om_border;
+  border-radius: var(--om-radius);
+  padding: 8px 10px;
+}
+
+.dj-status-line {
+  font-size: 0.9em;
+}
+
+.tool-pill {
+  padding: 1px 7px;
+  border-radius: var(--om-radius-small);
+  border: 1px solid @om_border;
+  font-size: 0.8em;
+}
+
+.tool-pill.ok {
+  border-color: alpha(@om_success, 0.5);
+  color: @om_success;
+}
+
+.tool-pill.err {
+  border-color: alpha(@om_danger, 0.5);
+  color: @om_danger;
+}
+
+.nudge-chip {
+  padding: 2px 9px;
+  min-height: 24px;
+  font-size: 0.84em;
+  border-radius: var(--om-radius-small);
+}
+
+.layers-popover {
+  padding: 10px 12px;
+  min-width: 240px;
+}
+
+.skill-viewer {
+  padding: 8px 10px;
+  font-size: 0.92em;
+}

@@ -1,0 +1,30 @@
+{"do": "resize", "width": 1160, "height": 760}
+{"do": "wait", "role": "button", "name": "QA Local DJ", "visible": true}
+{"do": "click", "role": "button", "name": "Presets"}
+{"do": "wait", "role": "button", "name": "Acid 303 Basement", "visible": true}
+{"do": "click", "role": "button", "name": "Acid 303 Basement"}
+{"do": "wait", "role": "label", "name": "LIVE", "visible": true}
+{"do": "shot", "path": "algorave-preset.png"}
+{"do": "key", "keys": "<Control>s"}
+{"do": "click", "role": "button", "name": "Saved"}
+{"do": "wait", "role": "button", "name": "Acid 303 Basement", "visible": true}
+{"do": "click", "role": "button", "name": "Vibes"}
+{"do": "wait", "role": "button", "name": "Warehouse 4AM", "visible": true}
+{"do": "click", "role": "button", "name": "Warehouse 4AM"}
+{"do": "wait", "role": "button", "name": "1. Sub Opening", "visible": true}
+{"do": "wait", "role": "button", "name": "2. Acid Lift", "visible": true}
+{"do": "wait", "role": "button", "name": "3. Dub Melt", "visible": true}
+{"do": "shot", "path": "algorave-live.png"}
+{"do": "key", "keys": "F2"}
+{"do": "wait", "role": "dialog", "visible": true}
+{"do": "shot", "path": "algorave-skills.png"}
+{"do": "key", "keys": "Escape"}
+{"do": "key", "keys": "F1"}
+{"do": "wait", "role": "dialog", "visible": true}
+{"do": "key", "keys": "Escape"}
+{"do": "language", "code": "da", "made_up": true}
+{"do": "wait", "role": "button", "name": "[da] Vibes", "visible": true}
+{"do": "language", "code": "en"}
+{"do": "click", "role": "button", "name": "Stop playback (Ctrl+.)"}
+{"do": "wait", "role": "label", "name": "STOPPED", "visible": true}
+{"do": "quit"}

@@ -1,0 +1,1965 @@
+//! Native GTK 4 + omui Algorave studio window.
+
+pub mod editor;
+pub mod visualizer;
+
+use crate::agent::{AgentEvent, QueueMode, SetSectionSpec, ToolExecutor, TransitionKind, run_turn};
+use crate::engine::{AudioEngine, EngineEvent, PlaybackState};
+use crate::model::{DiscoveredModel, ModelLocator};
+use crate::presets::{LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_bpm};
+use crate::skills::SKILLS;
+use crate::store::{SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
+use editor::PatternEditor;
+use gtk::{glib, prelude::*};
+use omui::{
+    Dialog, EmptyState, FileFilter, FilePicker, Keys, PickError, PickOptions, PortalFilePicker, Shell, ShortcutOverlay,
+    ShortcutSection, Split, Theme, Toast,
+};
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use visualizer::Visualizer;
+
+const EVOLVE_LEAD_SECS: u64 = 40;
+const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
+const MAX_HISTORY_TITLES: usize = 12;
+
+/// Single source of truth for the shortcut overlay and README parity test.
+pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Transport",
+        &[
+            ("Ctrl+Return", "Play or apply pattern"),
+            ("Ctrl+.", "Stop playback"),
+            ("Ctrl+N", "Skip to next queued section"),
+            ("Ctrl+E", "Evolve set with local AI now"),
+        ],
+    ),
+    (
+        "Studio",
+        &[
+            ("Ctrl+L", "Focus DJ prompt"),
+            ("Ctrl+B", "Toggle sidebar"),
+            ("Ctrl+S", "Save pattern to library"),
+            ("Ctrl+Shift+E", "Export pattern as .strudel file"),
+            ("F2", "Browse built-in Strudel skills"),
+        ],
+    ),
+    ("Window", &[("F1 / Ctrl+?", "Show or hide shortcuts"), ("Ctrl+W / Ctrl+Q", "Close window and quit")]),
+];
+
+#[derive(Clone)]
+struct ActiveQueue {
+    sections: Vec<SetSectionSpec>,
+    index: usize,
+    ends_at: Option<Instant>,
+    auto_evolve_requested_for_len: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Vibes,
+    Presets,
+    Saved,
+}
+
+type DeferredCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+type EngineCallback = Rc<RefCell<Option<Box<dyn Fn(EngineEvent)>>>>;
+type SliderAction = Box<dyn Fn(&Rc<Studio>, f64)>;
+
+struct StudioState {
+    playback: PlaybackState,
+    active_code: String,
+    active_title: String,
+    current_vibe: String,
+    queue: Option<ActiveQueue>,
+    single_started_at: Option<Instant>,
+    single_evolve_triggered: bool,
+    recent_titles: Vec<String>,
+    agent_history: Vec<Value>,
+    agent_running: bool,
+    agent_abort: Option<Arc<AtomicBool>>,
+    model: Option<DiscoveredModel>,
+    model_error: Option<String>,
+    library: Vec<SavedPattern>,
+    prefs: StudioPrefs,
+    followed_code: Option<String>,
+    sidebar_tab: SidebarTab,
+}
+
+pub struct Studio {
+    window: gtk::ApplicationWindow,
+    shell: Rc<Shell>,
+    engine: Rc<AudioEngine>,
+    visualizer: Rc<Visualizer>,
+    editor: Rc<PatternEditor>,
+    store: Store,
+    locator: ModelLocator,
+    picker: PortalFilePicker,
+    state: RefCell<StudioState>,
+
+    // Header controls
+    model_button: gtk::Button,
+    title_entry: gtk::Entry,
+    bpm_badge: gtk::Label,
+    play_button: gtk::Button,
+    skip_button: gtk::Button,
+    stop_button: gtk::Button,
+
+    // Sidebar controls
+    tab_vibes: gtk::Button,
+    tab_presets: gtk::Button,
+    tab_saved: gtk::Button,
+    sidebar_list: gtk::Box,
+
+    // Stage controls
+    error_banner: omui::Banner,
+    queue_strip: gtk::Box,
+    queue_chips: gtk::Box,
+    queue_timer_label: gtk::Label,
+    dj_status_label: gtk::Label,
+    dj_tools_box: gtk::Box,
+    dj_spinner: gtk::Spinner,
+    prompt_entry: gtk::Entry,
+    send_button: gtk::Button,
+    auto_evolve_switch: gtk::Switch,
+}
+
+/// Bridges background agent tool calls onto the GTK main loop's live `Studio` & Strudel engine.
+struct StudioExecutor {
+    studio_ptr: usize,
+}
+
+// Safety: `studio_ptr` is only dereferenced on the GTK main thread via `MainContext::invoke`
+// while the `Studio` window is alive; a `Weak<Studio>` inside a thread-local map guards lifetime.
+unsafe impl Send for StudioExecutor {}
+unsafe impl Sync for StudioExecutor {}
+
+thread_local! {
+    static LIVE_STUDIOS: RefCell<std::collections::HashMap<usize, Weak<Studio>>> = RefCell::new(std::collections::HashMap::new());
+}
+
+fn register_studio(studio: &Rc<Studio>) -> usize {
+    let key = Rc::as_ptr(studio) as usize;
+    LIVE_STUDIOS.with(|map| {
+        map.borrow_mut().insert(key, Rc::downgrade(studio));
+    });
+    key
+}
+
+fn unregister_studio(key: usize) {
+    LIVE_STUDIOS.with(|map| {
+        map.borrow_mut().remove(&key);
+    });
+}
+
+fn with_studio_on_main<T: Send + 'static>(
+    key: usize,
+    f: impl FnOnce(Rc<Studio>, async_channel::Sender<Result<T, String>>) + Send + 'static,
+) -> Result<T, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    glib::MainContext::default().invoke(move || {
+        let studio = LIVE_STUDIOS.with(|map| map.borrow().get(&key).and_then(Weak::upgrade));
+        match studio {
+            Some(s) => f(s, tx),
+            None => {
+                let _ = tx.send_blocking(Err("Algorave window is closed.".to_string()));
+            }
+        }
+    });
+    rx.recv_blocking().map_err(|_| "Studio dropped before completing tool call.".to_string())?
+}
+
+impl ToolExecutor for StudioExecutor {
+    fn get_state(&self) -> Result<Value, String> {
+        with_studio_on_main(self.studio_ptr, |studio, tx| {
+            let snap = studio.state_json_for_agent();
+            let _ = tx.send_blocking(Ok(snap));
+        })
+    }
+
+    fn play_pattern(
+        &self,
+        code: &str,
+        title: Option<&str>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+    ) -> Result<String, String> {
+        let code = code.to_string();
+        let title = title.map(str::to_string);
+        with_studio_on_main(self.studio_ptr, move |studio, tx| {
+            studio.agent_play_pattern(code, title, transition, cycles, tx);
+        })
+    }
+
+    fn queue_set(&self, sections: Vec<SetSectionSpec>, mode: QueueMode) -> Result<String, String> {
+        with_studio_on_main(self.studio_ptr, move |studio, tx| {
+            studio.agent_queue_set(sections, mode, tx);
+        })
+    }
+
+    fn stop(&self) -> Result<String, String> {
+        with_studio_on_main(self.studio_ptr, |studio, tx| {
+            studio.stop_playback();
+            let _ = tx.send_blocking(Ok("Stopped playback.".to_string()));
+        })
+    }
+}
+
+impl Studio {
+    pub fn build(app: &gtk::Application) -> Rc<Self> {
+        let theme = Theme::get().expect("omui Theme installed by omui::application");
+        let store = Store::open_default();
+        let locator = ModelLocator::from_env();
+        let library = store.load_library();
+        let prefs = store.load_prefs();
+
+        let starter = &catalog().patterns[0];
+        let initial_title =
+            if prefs.last_title.trim().is_empty() { starter.title.clone() } else { prefs.last_title.clone() };
+        let initial_code =
+            if prefs.last_code.trim().is_empty() { starter.code.clone() } else { prefs.last_code.clone() };
+
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("Algorave")
+            .default_width(1140)
+            .default_height(760)
+            .build();
+
+        // ── Header Bar ───────────────────────────────────────────────────────
+        let sidebar_btn = omui::icon_button(omui::icons::name::SIDEBAR, "");
+        omui::i18n::bind_tooltip(&sidebar_btn, "Toggle sidebar (Ctrl+B)");
+
+        let model_button =
+            gtk::Button::builder().css_classes(["flat", "model-pill"]).label(omui::tr("Checking model…")).build();
+        omui::i18n::bind_tooltip(&model_button, "Local AI DJ model status");
+
+        let title_box =
+            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
+        let title_entry = gtk::Entry::builder().text(&initial_title).css_classes(["title-entry"]).build();
+        title_entry.update_property(&[gtk::accessible::Property::Label("Pattern title")]);
+
+        let bpm_badge = gtk::Label::builder().css_classes(["bpm-pill", "monospace", "numeric"]).build();
+        title_box.append(&title_entry);
+        title_box.append(&bpm_badge);
+
+        let play_button = gtk::Button::builder().css_classes(["suggested-action"]).label(omui::tr("Play")).build();
+        omui::i18n::bind_tooltip(&play_button, "Play or apply pattern (Ctrl+Return)");
+
+        let skip_button = omui::icon_button(omui::icons::name::FORWARD, "");
+        omui::i18n::bind_tooltip(&skip_button, "Skip to next queued section (Ctrl+N)");
+        skip_button.set_sensitive(false);
+
+        let stop_button = omui::icon_button(omui::icons::name::PAUSE, "");
+        omui::i18n::bind_tooltip(&stop_button, "Stop playback (Ctrl+.)");
+        stop_button.set_sensitive(false);
+
+        let layers_popover = gtk::Popover::new();
+        let layers_btn = gtk::MenuButton::builder()
+            .icon_name(omui::icons::name::HEADPHONES)
+            .popover(&layers_popover)
+            .css_classes(["flat"])
+            .build();
+        omui::i18n::bind_tooltip(&layers_btn, "Ambient noise layers and volume");
+
+        let skills_btn = omui::icon_button(omui::icons::name::BOOK, "");
+        omui::i18n::bind_tooltip(&skills_btn, "Browse built-in Strudel skills (F2)");
+
+        let save_btn = omui::icon_button(omui::icons::name::SAVE, "");
+        omui::i18n::bind_tooltip(&save_btn, "Save pattern to library (Ctrl+S)");
+
+        let export_btn = omui::icon_button(omui::icons::name::DOWNLOAD, "");
+        omui::i18n::bind_tooltip(&export_btn, "Export pattern as .strudel file (Ctrl+Shift+E)");
+
+        let header = omui::header(Some(&title_box.upcast::<gtk::Widget>()));
+        header.pack_start(&sidebar_btn);
+        header.pack_start(&model_button);
+        header.pack_end(&export_btn);
+        header.pack_end(&save_btn);
+        header.pack_end(&skills_btn);
+        header.pack_end(&layers_btn);
+        header.pack_end(&stop_button);
+        header.pack_end(&skip_button);
+        header.pack_end(&play_button);
+        window.set_titlebar(Some(&header));
+
+        // ── Left Sidebar ─────────────────────────────────────────────────────
+        let sidebar_root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .css_classes(["sidebar", "sidebar-pane"])
+            .build();
+
+        let tabs_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .homogeneous(true)
+            .spacing(4)
+            .css_classes(["sidebar-tabs"])
+            .build();
+        let tab_vibes = gtk::Button::builder().css_classes(["flat", "active-tab"]).build();
+        omui::i18n::bind_label(&tab_vibes, "Vibes");
+        let tab_presets = gtk::Button::builder().css_classes(["flat"]).build();
+        omui::i18n::bind_label(&tab_presets, "Presets");
+        let tab_saved = gtk::Button::builder().css_classes(["flat"]).build();
+        omui::i18n::bind_label(&tab_saved, "Saved");
+        tabs_row.append(&tab_vibes);
+        tabs_row.append(&tab_presets);
+        tabs_row.append(&tab_saved);
+
+        let sidebar_list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).build();
+        let sidebar_scroll = gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .child(&sidebar_list)
+            .build();
+        sidebar_root.append(&tabs_row);
+        sidebar_root.append(&sidebar_scroll);
+
+        // ── Main Stage ───────────────────────────────────────────────────────
+        let stage = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .hexpand(true)
+            .vexpand(true)
+            .css_classes(["stage-pane"])
+            .build();
+
+        let visualizer = Visualizer::new(&theme);
+        let error_banner = omui::Banner::new("", Some(&omui::tr("Dismiss")));
+        error_banner.set_icon(Some(omui::icons::name::WARNING), "error");
+
+        // Set queue strip (visible when multi-section set is running)
+        let queue_strip = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .visible(false)
+            .css_classes(["queue-strip"])
+            .build();
+        let queue_chips =
+            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).hexpand(true).build();
+        let queue_scroll = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .child(&queue_chips)
+            .build();
+        let queue_timer_label =
+            gtk::Label::builder().css_classes(["caption", "monospace", "numeric", "dim-label"]).build();
+        let evolve_more_btn = gtk::Button::builder().css_classes(["flat", "nudge-chip"]).build();
+        omui::i18n::bind_label(&evolve_more_btn, "Evolve +");
+        omui::i18n::bind_tooltip(&evolve_more_btn, "Ask the local AI DJ to compose upcoming sections (Ctrl+E)");
+        queue_strip.append(&queue_scroll);
+        queue_strip.append(&queue_timer_label);
+        queue_strip.append(&evolve_more_btn);
+
+        // Pattern editor (user edit callback wired after Rc construction via cell)
+        let edit_cb: DeferredCallback = Rc::new(RefCell::new(None));
+        let edit_cb_inner = edit_cb.clone();
+        let editor = PatternEditor::new(&theme, move || {
+            if let Some(cb) = edit_cb_inner.borrow().as_ref() {
+                cb();
+            }
+        });
+        editor.set_text(&initial_code);
+
+        // AI DJ Console & Prompt Bar
+        let dj_console =
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["dj-console"]).build();
+
+        let dj_feed_row =
+            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
+        let dj_spinner = omui::spinner();
+        dj_spinner.set_visible(false);
+        let dj_status_label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .lines(2)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dj-status-line", "dim-label"])
+            .build();
+        omui::i18n::bind_label(&dj_status_label, "Pick a vibe, play a preset, or describe the set you want.");
+        let dj_tools_box = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
+        dj_feed_row.append(&dj_spinner);
+        dj_feed_row.append(&dj_status_label);
+        dj_feed_row.append(&dj_tools_box);
+
+        let nudges_row = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).build();
+        let nudges_scroll = gtk::ScrolledWindow::builder()
+            .hexpand(true)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .child(&nudges_row)
+            .build();
+
+        let prompt_row =
+            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
+        let auto_label = gtk::Label::builder().css_classes(["caption", "dim-label"]).build();
+        omui::i18n::bind_label(&auto_label, "Auto-Evolve");
+        let auto_evolve_switch = gtk::Switch::builder().active(prefs.auto_evolve).valign(gtk::Align::Center).build();
+        auto_evolve_switch.update_property(&[gtk::accessible::Property::Label("Auto-Evolve")]);
+        omui::i18n::bind_tooltip(
+            &auto_evolve_switch,
+            "Automatically compose and crossfade fresh sections before a set ends",
+        );
+
+        let prompt_entry = gtk::Entry::builder()
+            .hexpand(true)
+            .placeholder_text(omui::tr("Describe a vibe, tempo, mood, or live shift…"))
+            .build();
+        prompt_entry.update_property(&[gtk::accessible::Property::Label("DJ prompt")]);
+
+        let send_button = gtk::Button::builder().css_classes(["suggested-action"]).label(omui::tr("Compose")).build();
+        omui::i18n::bind_tooltip(&send_button, "Ask the local AI DJ to compose and play");
+
+        prompt_row.append(&auto_label);
+        prompt_row.append(&auto_evolve_switch);
+        prompt_row.append(&prompt_entry);
+        prompt_row.append(&send_button);
+
+        dj_console.append(&dj_feed_row);
+        dj_console.append(&nudges_scroll);
+        dj_console.append(&prompt_row);
+
+        // Hidden WebKitGTK audio engine host (wired via deferred event callback)
+        let engine_cb: EngineCallback = Rc::new(RefCell::new(None));
+        let engine_cb_inner = engine_cb.clone();
+        let engine = AudioEngine::new(move |ev| {
+            if let Some(cb) = engine_cb_inner.borrow().as_ref() {
+                cb(ev);
+            }
+        });
+
+        stage.append(&visualizer.root);
+        stage.append(&error_banner.widget);
+        stage.append(&queue_strip);
+        stage.append(&editor.root);
+        stage.append(&dj_console);
+        stage.append(&engine.host_widget);
+
+        let split = Split::new(&sidebar_root, &stage, (250, 360), Some(760));
+        split.set_resizable(true);
+        split.set_sidebar_width(296);
+
+        let shell = Shell::new(&window, &split.widget);
+
+        let studio = Rc::new(Self {
+            window: window.clone(),
+            shell,
+            engine: engine.clone(),
+            visualizer,
+            editor,
+            store,
+            locator,
+            picker: PortalFilePicker::new(),
+            state: RefCell::new(StudioState {
+                playback: PlaybackState::Stopped,
+                active_code: String::new(),
+                active_title: initial_title,
+                current_vibe: prefs.last_vibe.clone(),
+                queue: None,
+                single_started_at: None,
+                single_evolve_triggered: false,
+                recent_titles: Vec::new(),
+                agent_history: Vec::new(),
+                agent_running: false,
+                agent_abort: None,
+                model: None,
+                model_error: None,
+                library,
+                prefs,
+                followed_code: None,
+                sidebar_tab: SidebarTab::Vibes,
+            }),
+            model_button,
+            title_entry,
+            bpm_badge,
+            play_button,
+            skip_button,
+            stop_button,
+            tab_vibes,
+            tab_presets,
+            tab_saved,
+            sidebar_list,
+            error_banner,
+            queue_strip,
+            queue_chips,
+            queue_timer_label,
+            dj_status_label,
+            dj_tools_box,
+            dj_spinner,
+            prompt_entry,
+            send_button,
+            auto_evolve_switch,
+        });
+
+        let studio_key = register_studio(&studio);
+
+        // Wire deferred engine & editor callbacks
+        {
+            let weak = Rc::downgrade(&studio);
+            *engine_cb.borrow_mut() = Some(Box::new(move |ev| {
+                if let Some(s) = weak.upgrade() {
+                    s.on_engine_event(ev);
+                }
+            }));
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            *edit_cb.borrow_mut() = Some(Box::new(move || {
+                if let Some(s) = weak.upgrade() {
+                    s.on_editor_changed();
+                }
+            }));
+        }
+
+        studio.populate_nudges(&nudges_row);
+        studio.build_layers_popover(&layers_popover);
+        studio.refresh_sidebar();
+        studio.refresh_bpm_badge();
+        studio.refresh_model_async();
+
+        // ── Wire Buttons & Controls ──────────────────────────────────────────
+        let weak_split = split.downgrade();
+        sidebar_btn.connect_clicked(move |_| {
+            if let Some(sp) = weak_split.upgrade() {
+                sp.set_show_sidebar(!sp.shows_sidebar());
+            }
+        });
+
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.model_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.show_model_dialog();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.play_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.play_editor();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.skip_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.skip_next_section();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.stop_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.stop_playback();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            skills_btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.show_skills_dialog();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            save_btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.save_current_pattern();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            export_btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.export_current_pattern();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            evolve_more_btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.trigger_evolution_now();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.error_banner.connect_button_clicked(move || {
+                if let Some(s) = weak.upgrade() {
+                    s.error_banner.set_revealed(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.tab_vibes.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.set_sidebar_tab(SidebarTab::Vibes);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.tab_presets.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.set_sidebar_tab(SidebarTab::Presets);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.tab_saved.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.set_sidebar_tab(SidebarTab::Saved);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.title_entry.connect_changed(move |entry| {
+                if let Some(s) = weak.upgrade() {
+                    let mut st = s.state.borrow_mut();
+                    st.active_title = entry.text().to_string();
+                    st.prefs.last_title = st.active_title.clone();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.auto_evolve_switch.connect_state_set(move |_, active| {
+                if let Some(s) = weak.upgrade() {
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.auto_evolve = active;
+                    let _ = s.store.save_prefs(&st.prefs);
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.send_button.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.on_send_or_cancel();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            studio.prompt_entry.connect_activate(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.on_send_or_cancel();
+                }
+            });
+        }
+
+        // ── Keyboard Shortcuts (typed-into app: F1 / Ctrl+? / Ctrl+Q / Ctrl+W) ──
+        let shortcuts = ShortcutOverlay::new(|| {
+            SHORTCUT_SECTIONS
+                .iter()
+                .map(|(section, rows)| {
+                    let translated: Vec<(String, String)> =
+                        rows.iter().map(|(k, d)| ((*k).to_string(), omui::i18n::translate(d))).collect();
+                    ShortcutSection { title: omui::i18n::translate(section), keys: translated }
+                })
+                .collect()
+        });
+        let _ = shortcuts.install(&window, true);
+        let _ = omui::quit_keys(&window);
+
+        let keys = Keys::new(&window);
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>Return", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.play_editor();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>period", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.stop_playback();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>n", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.skip_next_section();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>e", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.trigger_evolution_now();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>l", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.prompt_entry.grab_focus();
+                }
+            });
+        }
+        {
+            let weak_split = split.downgrade();
+            keys.on_always("<Control>b", move || {
+                if let Some(sp) = weak_split.upgrade() {
+                    sp.set_show_sidebar(!sp.shows_sidebar());
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control>s", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.save_current_pattern();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("<Control><Shift>E", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.export_current_pattern();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            keys.on_always("F2", move || {
+                if let Some(s) = weak.upgrade() {
+                    s.show_skills_dialog();
+                }
+            });
+        }
+
+        // Pause telemetry when window is hidden/minimized; clean up on close.
+        {
+            let eng = engine.clone();
+            window.connect_is_active_notify(move |w| {
+                eng.set_visible(w.is_visible());
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            window.connect_close_request(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.cancel_agent();
+                    s.engine.stop();
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.last_code = s.editor.text();
+                    st.prefs.last_title = s.title_entry.text().to_string();
+                    let _ = s.store.save_prefs(&st.prefs);
+                }
+                unregister_studio(studio_key);
+                glib::Propagation::Proceed
+            });
+        }
+
+        // 1-second continuous set scheduler & Auto-Evolve loop (lightweight no-op when stopped).
+        {
+            let weak = Rc::downgrade(&studio);
+            glib::timeout_add_seconds_local(1, move || {
+                let Some(s) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                s.tick_set_scheduler();
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Re-render dynamic labels when Omarchy's language changes live.
+        {
+            let weak = Rc::downgrade(&studio);
+            omui::i18n::on_change(&window, move || {
+                if let Some(s) = weak.upgrade() {
+                    s.visualizer.refresh_labels();
+                    s.refresh_transport_buttons();
+                    s.refresh_bpm_badge();
+                    s.update_queue_countdown();
+                    s.prompt_entry
+                        .set_placeholder_text(Some(&omui::tr("Describe a vibe, tempo, mood, or live shift…")));
+                    if !s.state.borrow().agent_running {
+                        s.send_button.set_label(&omui::tr("Compose"));
+                    }
+                }
+            });
+        }
+
+        // Keep Studio alive for the lifetime of the window.
+        let keep_alive = studio.clone();
+        window.connect_destroy(move |_| {
+            let _ = &keep_alive;
+            unregister_studio(studio_key);
+        });
+
+        window.present();
+        studio
+    }
+
+    fn populate_nudges(self: &Rc<Self>, container: &gtk::Box) {
+        for nudge in LIVE_NUDGES {
+            let btn = gtk::Button::builder().label(nudge.label).css_classes(["flat", "nudge-chip"]).build();
+            let prompt = nudge.prompt.to_string();
+            let weak = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.submit_prompt(&prompt, false);
+                }
+            });
+            container.append(&btn);
+        }
+    }
+
+    fn build_layers_popover(self: &Rc<Self>, popover: &gtk::Popover) {
+        let box_root = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .css_classes(["layers-popover"])
+            .build();
+        let heading = omui::label(&omui::tr("Mix & Ambient Layers"), "heading");
+        heading.set_xalign(0.0);
+        box_root.append(&heading);
+
+        let prefs = self.state.borrow().prefs.clone();
+        let add_slider = |label_text: String, initial: f64, on_change: SliderAction| {
+            let row = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+            let lbl = gtk::Label::builder().label(&label_text).xalign(0.0).css_classes(["caption"]).build();
+            let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.02);
+            scale.set_value(initial);
+            scale.set_draw_value(false);
+            let weak = Rc::downgrade(self);
+            scale.connect_value_changed(move |sc| {
+                if let Some(s) = weak.upgrade() {
+                    on_change(&s, sc.value());
+                }
+            });
+            row.append(&lbl);
+            row.append(&scale);
+            box_root.append(&row);
+        };
+
+        add_slider(
+            omui::tr("Master Volume"),
+            prefs.master_gain,
+            Box::new(|s, v| {
+                let mut st = s.state.borrow_mut();
+                st.prefs.master_gain = v;
+                let _ = s.store.save_prefs(&st.prefs);
+                s.engine.set_master_gain(v);
+            }),
+        );
+        add_slider(
+            omui::tr("Rain"),
+            prefs.ambient.rain,
+            Box::new(|s, v| {
+                let mut st = s.state.borrow_mut();
+                st.prefs.ambient.rain = v;
+                let a = st.prefs.ambient.clone();
+                let _ = s.store.save_prefs(&st.prefs);
+                s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+            }),
+        );
+        add_slider(
+            omui::tr("Brown Noise"),
+            prefs.ambient.brown,
+            Box::new(|s, v| {
+                let mut st = s.state.borrow_mut();
+                st.prefs.ambient.brown = v;
+                let a = st.prefs.ambient.clone();
+                let _ = s.store.save_prefs(&st.prefs);
+                s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+            }),
+        );
+        add_slider(
+            omui::tr("Pink Noise"),
+            prefs.ambient.pink,
+            Box::new(|s, v| {
+                let mut st = s.state.borrow_mut();
+                st.prefs.ambient.pink = v;
+                let a = st.prefs.ambient.clone();
+                let _ = s.store.save_prefs(&st.prefs);
+                s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+            }),
+        );
+        add_slider(
+            omui::tr("White Noise"),
+            prefs.ambient.white,
+            Box::new(|s, v| {
+                let mut st = s.state.borrow_mut();
+                st.prefs.ambient.white = v;
+                let a = st.prefs.ambient.clone();
+                let _ = s.store.save_prefs(&st.prefs);
+                s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+            }),
+        );
+
+        popover.set_child(Some(&box_root));
+    }
+
+    fn set_sidebar_tab(self: &Rc<Self>, tab: SidebarTab) {
+        self.state.borrow_mut().sidebar_tab = tab;
+        omui::set_class(&self.tab_vibes, "active-tab", tab == SidebarTab::Vibes);
+        omui::set_class(&self.tab_presets, "active-tab", tab == SidebarTab::Presets);
+        omui::set_class(&self.tab_saved, "active-tab", tab == SidebarTab::Saved);
+        self.refresh_sidebar();
+    }
+
+    fn refresh_sidebar(self: &Rc<Self>) {
+        omui::clear(&self.sidebar_list);
+        let tab = self.state.borrow().sidebar_tab;
+        match tab {
+            SidebarTab::Vibes => {
+                for vibe in &catalog().vibes {
+                    self.sidebar_list.append(&self.build_vibe_row(vibe));
+                }
+            }
+            SidebarTab::Presets => {
+                for preset in &catalog().patterns {
+                    self.sidebar_list.append(&self.build_preset_row(preset));
+                }
+            }
+            SidebarTab::Saved => {
+                let saved = self.state.borrow().library.clone();
+                if saved.is_empty() {
+                    let empty = EmptyState::new(
+                        Some(omui::icons::name::DOCUMENT),
+                        &omui::tr("No saved patterns yet"),
+                        Some(&omui::tr("Press Ctrl+S to keep a pattern you love.")),
+                    );
+                    self.sidebar_list.append(&empty.widget);
+                } else {
+                    for item in &saved {
+                        self.sidebar_list.append(&self.build_saved_row(item));
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_vibe_row(self: &Rc<Self>, vibe: &VibeSuggestion) -> gtk::Button {
+        let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+        let top = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(6).build();
+        let title = gtk::Label::builder()
+            .label(&vibe.title)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["preset-title"])
+            .build();
+        let tag = omui::badge(&vibe.tag, "badge");
+        top.append(&title);
+        top.append(&tag);
+        let sub = gtk::Label::builder()
+            .label(&vibe.subtitle)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "preset-meta"])
+            .build();
+        content.append(&top);
+        content.append(&sub);
+
+        let btn = gtk::Button::builder().child(&content).css_classes(["flat", "preset-row"]).build();
+        btn.update_property(&[gtk::accessible::Property::Label(&vibe.title)]);
+
+        let prompt = vibe.prompt.clone();
+        let title_str = vibe.title.clone();
+        let weak = Rc::downgrade(self);
+        btn.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.state.borrow_mut().current_vibe = title_str.clone();
+                s.submit_prompt(&prompt, false);
+            }
+        });
+        btn
+    }
+
+    fn build_preset_row(self: &Rc<Self>, preset: &PresetPattern) -> gtk::Box {
+        let outer = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
+
+        let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).build();
+        let title = gtk::Label::builder()
+            .label(&preset.title)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["preset-title"])
+            .build();
+        let sub = gtk::Label::builder()
+            .label(format!("{} · {}", preset.mood, omui::trf("{} BPM", &[&preset.bpm])))
+            .xalign(0.0)
+            .css_classes(["dim-label", "preset-meta", "numeric"])
+            .build();
+        content.append(&title);
+        content.append(&sub);
+
+        let play_btn = gtk::Button::builder().child(&content).hexpand(true).css_classes(["flat", "preset-row"]).build();
+        play_btn.update_property(&[gtk::accessible::Property::Label(&preset.title)]);
+
+        let p_code = preset.code.clone();
+        let p_title = preset.title.clone();
+        let weak = Rc::downgrade(self);
+        play_btn.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.load_and_play_pattern(&p_title, &p_code, TransitionKind::Handoff);
+            }
+        });
+
+        let riff_btn = gtk::Button::builder().css_classes(["flat", "nudge-chip"]).valign(gtk::Align::Center).build();
+        omui::i18n::bind_label(&riff_btn, "Riff");
+        omui::i18n::bind_tooltip(&riff_btn, "Play this preset and evolve it continuously with AI");
+        let r_code = preset.code.clone();
+        let r_title = preset.title.clone();
+        let r_bpm = preset.bpm;
+        let weak = Rc::downgrade(self);
+        riff_btn.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.load_and_play_pattern(&r_title, &r_code, TransitionKind::Handoff);
+                let prompt = format!(
+                    "Start from the currently playing \"{r_title}\" ({r_bpm} BPM) pattern and append 3 evolving continuation sections with queue_set(mode: \"append\") that keep its tempo and sonic world while taking the groove on an arc."
+                );
+                s.state.borrow_mut().current_vibe = r_title.clone();
+                s.submit_prompt(&prompt, true);
+            }
+        });
+
+        outer.append(&play_btn);
+        outer.append(&riff_btn);
+        outer
+    }
+
+    fn build_saved_row(self: &Rc<Self>, item: &SavedPattern) -> gtk::Box {
+        let outer = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
+        let title = gtk::Label::builder()
+            .label(&item.title)
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["preset-title"])
+            .build();
+        let load_btn = gtk::Button::builder().child(&title).hexpand(true).css_classes(["flat", "preset-row"]).build();
+        load_btn.update_property(&[gtk::accessible::Property::Label(&item.title)]);
+
+        let l_title = item.title.clone();
+        let l_code = item.code.clone();
+        let weak = Rc::downgrade(self);
+        load_btn.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.load_and_play_pattern(&l_title, &l_code, TransitionKind::Handoff);
+            }
+        });
+
+        let del_btn = omui::icon_button(omui::icons::name::DELETE, "");
+        omui::i18n::bind_tooltip(&del_btn, "Delete saved pattern");
+        let del_id = item.id.clone();
+        let weak = Rc::downgrade(self);
+        del_btn.connect_clicked(move |_| {
+            if let Some(s) = weak.upgrade() {
+                s.delete_saved_pattern(&del_id);
+            }
+        });
+
+        outer.append(&load_btn);
+        outer.append(&del_btn);
+        outer
+    }
+
+    fn refresh_model_async(self: &Rc<Self>) {
+        let locator = self.locator.clone();
+        let weak = Rc::downgrade(self);
+        omui::background(
+            move || locator.discover(),
+            move |res| {
+                let Some(s) = weak.upgrade() else { return };
+                let mut st = s.state.borrow_mut();
+                match res.and_then(|inner| inner) {
+                    Ok(model) => {
+                        let badge = model.badge_label();
+                        st.model = Some(model);
+                        st.model_error = None;
+                        drop(st);
+                        s.model_button.set_label(&badge);
+                        omui::set_class(&s.model_button, "ok", true);
+                        omui::set_class(&s.model_button, "missing", false);
+                    }
+                    Err(err) => {
+                        st.model = None;
+                        st.model_error = Some(err);
+                        drop(st);
+                        s.model_button.set_label(&omui::tr("No local model"));
+                        omui::set_class(&s.model_button, "ok", false);
+                        omui::set_class(&s.model_button, "missing", true);
+                    }
+                }
+            },
+        );
+    }
+
+    fn on_engine_event(self: &Rc<Self>, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Ready => {
+                let prefs = self.state.borrow().prefs.clone();
+                self.engine.set_master_gain(prefs.master_gain);
+                self.engine.set_ambient(
+                    prefs.ambient.rain,
+                    prefs.ambient.brown,
+                    prefs.ambient.pink,
+                    prefs.ambient.white,
+                );
+            }
+            EngineEvent::State { playback, active_code, error, cycle } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.playback = playback.clone();
+                    st.active_code = active_code.clone();
+                }
+                let bpm = extract_bpm(&active_code).or_else(|| extract_bpm(&self.editor.text()));
+                self.visualizer.set_state(playback.clone(), bpm, cycle);
+                if !playback.is_active() {
+                    self.editor.clear_playback_highlights();
+                }
+                if let Some(err) = error {
+                    self.error_banner.set_title(&err);
+                    self.error_banner.set_revealed(true);
+                } else {
+                    self.error_banner.set_revealed(false);
+                }
+                self.refresh_transport_buttons();
+            }
+            EngineEvent::Frame(frame) => {
+                self.visualizer.push_frame(&frame);
+                let show_hl = {
+                    let st = self.state.borrow();
+                    st.playback == PlaybackState::Playing && self.editor.text().trim() == st.active_code.trim()
+                };
+                if show_hl {
+                    self.editor.set_playback_highlights(&frame.ranges);
+                }
+            }
+            EngineEvent::Error(err) => {
+                self.error_banner.set_title(&err);
+                self.error_banner.set_revealed(true);
+            }
+        }
+    }
+
+    fn on_editor_changed(&self) {
+        self.refresh_bpm_badge();
+        self.refresh_transport_buttons();
+    }
+
+    fn refresh_bpm_badge(&self) {
+        let code = self.editor.text();
+        let bpm = extract_bpm(&code).unwrap_or(120);
+        self.bpm_badge.set_label(&omui::trf("{} BPM", &[&bpm]));
+    }
+
+    fn refresh_transport_buttons(&self) {
+        let st = self.state.borrow();
+        let active = st.playback.is_active();
+        let unapplied = st.playback == PlaybackState::Playing && self.editor.text().trim() != st.active_code.trim();
+        let play_label = if unapplied {
+            omui::tr("Apply")
+        } else if st.playback == PlaybackState::Transitioning {
+            omui::tr("Fading…")
+        } else if st.playback == PlaybackState::Playing {
+            omui::tr("Restart")
+        } else {
+            omui::tr("Play")
+        };
+        self.play_button.set_label(&play_label);
+        self.stop_button.set_sensitive(active);
+        let has_next = st.queue.as_ref().is_some_and(|q| q.index + 1 < q.sections.len());
+        self.skip_button.set_sensitive(has_next);
+    }
+
+    fn load_and_play_pattern(self: &Rc<Self>, title: &str, code: &str, style: TransitionKind) {
+        self.title_entry.set_text(title);
+        self.editor.set_text(code);
+        {
+            let mut st = self.state.borrow_mut();
+            st.active_title = title.to_string();
+            st.queue = None;
+            st.single_started_at = Some(Instant::now());
+            st.single_evolve_triggered = false;
+            st.followed_code = Some(code.to_string());
+            push_recent_title(&mut st.recent_titles, title);
+        }
+        self.refresh_queue_ui();
+        self.refresh_bpm_badge();
+        self.play_code_direct(code, style, None);
+    }
+
+    fn play_editor(self: &Rc<Self>) {
+        let code = self.editor.text();
+        if code.trim().is_empty() {
+            self.shell.toast(&omui::tr("Write or select a Strudel pattern first."));
+            return;
+        }
+        let title = self.title_entry.text().to_string();
+        {
+            let mut st = self.state.borrow_mut();
+            st.queue = None;
+            st.single_started_at = Some(Instant::now());
+            st.single_evolve_triggered = false;
+            st.followed_code = Some(code.clone());
+            if !title.trim().is_empty() {
+                push_recent_title(&mut st.recent_titles, &title);
+            }
+        }
+        self.refresh_queue_ui();
+        self.play_code_direct(&code, TransitionKind::Cut, None);
+    }
+
+    fn play_code_direct(self: &Rc<Self>, code: &str, style: TransitionKind, cycles: Option<u32>) {
+        let weak = Rc::downgrade(self);
+        self.engine.play(code, style, cycles, move |res| {
+            let Some(s) = weak.upgrade() else { return };
+            if let Err(err) = res {
+                s.error_banner.set_title(&err);
+                s.error_banner.set_revealed(true);
+            }
+        });
+    }
+
+    fn stop_playback(self: &Rc<Self>) {
+        self.cancel_agent();
+        {
+            let mut st = self.state.borrow_mut();
+            st.queue = None;
+            st.single_started_at = None;
+            st.single_evolve_triggered = false;
+        }
+        self.engine.stop();
+        self.refresh_queue_ui();
+        self.refresh_transport_buttons();
+    }
+
+    fn save_current_pattern(self: &Rc<Self>) {
+        let title = self.title_entry.text().to_string();
+        let code = self.editor.text();
+        match self.store.save_pattern(&title, &code) {
+            Ok(saved) => {
+                self.state.borrow_mut().library = self.store.load_library();
+                if self.state.borrow().sidebar_tab == SidebarTab::Saved {
+                    self.refresh_sidebar();
+                }
+                self.shell.toast(&omui::trf("Saved \"{}\"", &[&saved.title]));
+            }
+            Err(err) => {
+                self.shell.toast(&err);
+            }
+        }
+    }
+
+    fn delete_saved_pattern(self: &Rc<Self>, id: &str) {
+        match self.store.delete_pattern(id) {
+            Ok(Some(removed)) => {
+                self.state.borrow_mut().library = self.store.load_library();
+                self.refresh_sidebar();
+                let title = removed.title.clone();
+                let weak = Rc::downgrade(self);
+                let toast = Toast::new(&omui::trf("Deleted \"{}\"", &[&title])).action(&omui::tr("Undo"), move || {
+                    if let Some(s) = weak.upgrade() {
+                        let _ = s.store.restore_pattern(removed.clone());
+                        s.state.borrow_mut().library = s.store.load_library();
+                        s.refresh_sidebar();
+                    }
+                });
+                self.shell.add_toast(toast);
+            }
+            Ok(None) => {}
+            Err(err) => self.shell.toast(&err),
+        }
+    }
+
+    fn export_current_pattern(self: &Rc<Self>) {
+        let code = self.editor.text();
+        if code.trim().is_empty() {
+            self.shell.toast(&omui::tr("Nothing to export."));
+            return;
+        }
+        let title = self.title_entry.text().to_string();
+        let mut opts = PickOptions::new(&omui::tr("Export Strudel Pattern"));
+        opts.name = Some(pattern_filename(&title));
+        opts.filters = vec![FileFilter::new(&omui::tr("Strudel patterns"), &["*.strudel", "*.js"])];
+        let weak = Rc::downgrade(self);
+        self.picker.save(
+            opts,
+            Box::new(move |picked| {
+                let Some(s) = weak.upgrade() else { return };
+                match picked {
+                    Ok(paths) => {
+                        if let Some(path) = paths.first() {
+                            match atomic_write(path, code.as_bytes()) {
+                                Ok(()) => {
+                                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("pattern.strudel");
+                                    s.shell.toast(&omui::trf("Exported {}", &[&name]));
+                                }
+                                Err(err) => s.shell.toast(&err),
+                            }
+                        }
+                    }
+                    Err(PickError::Cancelled) => {}
+                    Err(err) => s.shell.toast(&err.to_string()),
+                }
+            }),
+        );
+    }
+
+    // ── Queue & Continuous Auto-Evolve ───────────────────────────────────────
+
+    fn refresh_queue_ui(self: &Rc<Self>) {
+        omui::clear(&self.queue_chips);
+        let queue_opt = self.state.borrow().queue.clone();
+        let Some(q) = queue_opt else {
+            self.queue_strip.set_visible(false);
+            self.refresh_transport_buttons();
+            return;
+        };
+        self.queue_strip.set_visible(true);
+        for (idx, sec) in q.sections.iter().enumerate() {
+            let chip = gtk::Button::builder()
+                .label(format!("{}. {}", idx + 1, sec.title))
+                .css_classes(if idx == q.index {
+                    vec!["flat", "queue-chip", "current"]
+                } else {
+                    vec!["flat", "queue-chip"]
+                })
+                .build();
+            let weak = Rc::downgrade(self);
+            chip.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.jump_to_queue_section(idx, TransitionKind::Blend);
+                }
+            });
+            self.queue_chips.append(&chip);
+        }
+        self.update_queue_countdown();
+        self.refresh_transport_buttons();
+    }
+
+    fn update_queue_countdown(&self) {
+        let st = self.state.borrow();
+        let Some(q) = st.queue.as_ref() else {
+            self.queue_timer_label.set_label("");
+            return;
+        };
+        let label = match q.ends_at {
+            Some(deadline) => {
+                let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
+                format!("{}/{}, {}:{:02}", q.index + 1, q.sections.len(), rem / 60, rem % 60)
+            }
+            None => {
+                let tag = if st.prefs.auto_evolve { omui::tr("evolving") } else { omui::tr("holding") };
+                format!("{}/{} · {tag}", q.index + 1, q.sections.len())
+            }
+        };
+        self.queue_timer_label.set_label(&label);
+    }
+
+    fn jump_to_queue_section(self: &Rc<Self>, idx: usize, style: TransitionKind) {
+        let section = {
+            let mut st = self.state.borrow_mut();
+            let auto_evolve = st.prefs.auto_evolve;
+            let Some(q) = st.queue.as_mut() else { return };
+            if idx >= q.sections.len() {
+                return;
+            }
+            q.index = idx;
+            let sec = q.sections[idx].clone();
+            let secs = (sec.minutes * 60.0).round().max(15.0) as u64;
+            q.ends_at = if idx + 1 < q.sections.len() || auto_evolve {
+                Some(Instant::now() + Duration::from_secs(secs))
+            } else {
+                None
+            };
+            st.active_title = sec.title.clone();
+            push_recent_title(&mut st.recent_titles, &sec.title);
+            sec
+        };
+
+        let should_follow = {
+            let st = self.state.borrow();
+            st.followed_code.as_deref().is_none_or(|prev| prev.trim() == self.editor.text().trim())
+        };
+        if should_follow {
+            self.title_entry.set_text(&section.title);
+            self.editor.set_text(&section.code);
+            self.state.borrow_mut().followed_code = Some(section.code.clone());
+            self.refresh_bpm_badge();
+        }
+        self.refresh_queue_ui();
+        self.play_code_direct(&section.code, style, None);
+    }
+
+    fn skip_next_section(self: &Rc<Self>) {
+        let next =
+            self.state.borrow().queue.as_ref().and_then(|q| (q.index + 1 < q.sections.len()).then_some(q.index + 1));
+        if let Some(idx) = next {
+            self.jump_to_queue_section(idx, TransitionKind::Blend);
+        }
+    }
+
+    fn tick_set_scheduler(self: &Rc<Self>) {
+        let (should_advance, should_evolve) = {
+            let st = self.state.borrow();
+            if st.playback != PlaybackState::Playing {
+                return;
+            }
+            if let Some(q) = st.queue.as_ref() {
+                let now = Instant::now();
+                let on_last = q.index + 1 >= q.sections.len();
+                let advance = q.ends_at.is_some_and(|t| now >= t) && !on_last;
+                let near_end = q.ends_at.is_none_or(|t| t.saturating_duration_since(now).as_secs() <= EVOLVE_LEAD_SECS);
+                let evolve = st.prefs.auto_evolve
+                    && on_last
+                    && near_end
+                    && !st.agent_running
+                    && st.model.is_some()
+                    && q.auto_evolve_requested_for_len != q.sections.len();
+                (advance, evolve)
+            } else {
+                let single_due = st.prefs.auto_evolve
+                    && !st.single_evolve_triggered
+                    && !st.agent_running
+                    && st.model.is_some()
+                    && st.single_started_at.is_some_and(|t| t.elapsed().as_secs() >= SINGLE_TRACK_EVOLVE_SECS);
+                (false, single_due)
+            }
+        };
+
+        self.update_queue_countdown();
+
+        if should_advance {
+            self.skip_next_section();
+            return;
+        }
+        if should_evolve {
+            {
+                let mut st = self.state.borrow_mut();
+                if let Some(q) = st.queue.as_mut() {
+                    q.auto_evolve_requested_for_len = q.sections.len();
+                } else {
+                    st.single_evolve_triggered = true;
+                }
+            }
+            self.trigger_evolution_now();
+        }
+    }
+
+    fn trigger_evolution_now(self: &Rc<Self>) {
+        let (title, vibe, bpm) = {
+            let st = self.state.borrow();
+            let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text())).unwrap_or(126);
+            (st.active_title.clone(), st.current_vibe.clone(), bpm)
+        };
+        let vibe_hint = if vibe.trim().is_empty() { String::new() } else { format!(" (vibe: {vibe})") };
+        let prompt = format!(
+            "Auto-Evolve: we are playing \"{title}\" at {bpm} BPM{vibe_hint}. Call get_state() if needed, then call queue_set(mode: \"append\") with 2 or 3 fresh, audibly distinct continuation sections at {bpm} BPM that carry the set smoothly forward without interrupting the current track."
+        );
+        self.submit_prompt(&prompt, true);
+    }
+
+    // ── Local AI Agent Integration ───────────────────────────────────────────
+
+    fn on_send_or_cancel(self: &Rc<Self>) {
+        if self.state.borrow().agent_running {
+            self.cancel_agent();
+            return;
+        }
+        let text = self.prompt_entry.text().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.prompt_entry.set_text("");
+        self.state.borrow_mut().current_vibe = text.clone();
+        self.submit_prompt(&text, false);
+    }
+
+    fn cancel_agent(&self) {
+        let mut st = self.state.borrow_mut();
+        if let Some(flag) = st.agent_abort.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        st.agent_running = false;
+        self.dj_spinner.set_visible(false);
+        self.dj_spinner.stop();
+        self.send_button.set_label(&omui::tr("Compose"));
+    }
+
+    fn submit_prompt(self: &Rc<Self>, prompt: &str, quiet_auto: bool) {
+        // Cancel any previous turn so the newest user request wins immediately.
+        self.cancel_agent();
+
+        let abort = Arc::new(AtomicBool::new(false));
+        let history = {
+            let mut st = self.state.borrow_mut();
+            st.agent_running = true;
+            st.agent_abort = Some(abort.clone());
+            st.agent_history.clone()
+        };
+
+        omui::clear(&self.dj_tools_box);
+        self.dj_spinner.set_visible(true);
+        self.dj_spinner.start();
+        self.send_button.set_label(&omui::tr("Cancel"));
+        self.dj_status_label.set_label(&if quiet_auto {
+            omui::tr("Auto-evolving next sections…")
+        } else {
+            omui::tr("Composing with local AI…")
+        });
+
+        let locator = self.locator.clone();
+        let prompt_owned = prompt.to_string();
+        let executor = StudioExecutor { studio_ptr: Rc::as_ptr(self) as usize };
+        let (tx, rx) = async_channel::unbounded::<AgentEvent>();
+
+        let held = omui::hold();
+        std::thread::spawn(move || {
+            run_turn(&locator, history, &prompt_owned, &executor, &abort, &mut |ev| {
+                let _ = tx.send_blocking(ev);
+            });
+        });
+
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let mut streamed_text = String::new();
+            while let Ok(ev) = rx.recv().await {
+                let Some(s) = weak.upgrade() else { break };
+                match ev {
+                    AgentEvent::Status(msg) => {
+                        s.dj_status_label.set_label(&msg);
+                    }
+                    AgentEvent::ThinkingDelta(delta) => {
+                        if streamed_text.is_empty() && !delta.trim().is_empty() {
+                            s.dj_status_label.set_label(&omui::tr("Thinking…"));
+                        }
+                    }
+                    AgentEvent::TextDelta(delta) => {
+                        streamed_text.push_str(&delta);
+                        let compact = streamed_text.trim().replace('\n', " ");
+                        if !compact.is_empty() {
+                            s.dj_status_label.set_label(&compact);
+                        }
+                    }
+                    AgentEvent::ToolStart { summary } => {
+                        while count_children(&s.dj_tools_box) >= 3 {
+                            if let Some(first) = s.dj_tools_box.first_child() {
+                                s.dj_tools_box.remove(&first);
+                            } else {
+                                break;
+                            }
+                        }
+                        let pill =
+                            gtk::Label::builder().label(&summary).css_classes(["tool-pill", "monospace"]).build();
+                        s.dj_tools_box.append(&pill);
+                    }
+                    AgentEvent::ToolEnd { ok, summary } => {
+                        if let Some(last) = s.dj_tools_box.last_child() {
+                            omui::set_class(&last, "ok", ok);
+                            omui::set_class(&last, "err", !ok);
+                            if let Some(lbl) = last.downcast_ref::<gtk::Label>() {
+                                lbl.set_tooltip_text(Some(&summary));
+                            }
+                        }
+                    }
+                    AgentEvent::Done { reply, model, history } => {
+                        {
+                            let mut st = s.state.borrow_mut();
+                            st.agent_running = false;
+                            st.agent_abort = None;
+                            st.agent_history = history;
+                        }
+                        s.dj_spinner.set_visible(false);
+                        s.dj_spinner.stop();
+                        s.send_button.set_label(&omui::tr("Compose"));
+                        let text = if reply.trim().is_empty() {
+                            omui::trf("Set updated by {}", &[&model])
+                        } else {
+                            reply.replace('\n', " ")
+                        };
+                        s.dj_status_label.set_label(&text);
+                        s.refresh_model_async();
+                        break;
+                    }
+                    AgentEvent::Aborted => {
+                        let mut st = s.state.borrow_mut();
+                        st.agent_running = false;
+                        st.agent_abort = None;
+                        drop(st);
+                        s.dj_spinner.set_visible(false);
+                        s.dj_spinner.stop();
+                        s.send_button.set_label(&omui::tr("Compose"));
+                        s.dj_status_label.set_label(&omui::tr("Cancelled."));
+                        break;
+                    }
+                    AgentEvent::Error(err) => {
+                        let mut st = s.state.borrow_mut();
+                        st.agent_running = false;
+                        st.agent_abort = None;
+                        drop(st);
+                        s.dj_spinner.set_visible(false);
+                        s.dj_spinner.stop();
+                        s.send_button.set_label(&omui::tr("Compose"));
+                        s.dj_status_label.set_label(&err);
+                        if !quiet_auto {
+                            s.error_banner.set_title(&err);
+                            s.error_banner.set_revealed(true);
+                        }
+                        s.refresh_model_async();
+                        break;
+                    }
+                }
+            }
+            drop(held);
+        });
+    }
+
+    fn state_json_for_agent(&self) -> Value {
+        let st = self.state.borrow();
+        let editor_code = self.editor.text();
+        let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&editor_code));
+        let queue_val = st.queue.as_ref().map(|q| {
+            let remaining_s = q
+                .ends_at
+                .map(|t| t.saturating_duration_since(Instant::now()).as_secs());
+            json!({
+                "index": q.index,
+                "total": q.sections.len(),
+                "remainingSeconds": remaining_s,
+                "sections": q.sections.iter().map(|s| json!({ "title": s.title, "minutes": s.minutes })).collect::<Vec<_>>(),
+            })
+        });
+        json!({
+            "playbackState": st.playback.as_str(),
+            "title": st.active_title,
+            "bpm": bpm,
+            "activeCode": if st.active_code.is_empty() { editor_code } else { st.active_code.clone() },
+            "vibe": st.current_vibe,
+            "autoEvolve": st.prefs.auto_evolve,
+            "queue": queue_val,
+            "recentTitles": st.recent_titles,
+        })
+    }
+
+    fn agent_play_pattern(
+        self: &Rc<Self>,
+        code: String,
+        title: Option<String>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+        tx: async_channel::Sender<Result<String, String>>,
+    ) {
+        let weak = Rc::downgrade(self);
+        let code_for_play = code.clone();
+        self.engine.validate(&code, move |val_res| {
+            let Some(s) = weak.upgrade() else {
+                let _ = tx.send_blocking(Err("Window closed.".to_string()));
+                return;
+            };
+            match val_res {
+                Err(err) => {
+                    let _ = tx.send_blocking(Err(err));
+                }
+                Ok(problems) if !problems.is_empty() => {
+                    let msg = format!(
+                        "Pattern rejected — fix these and call play_pattern again:\n- {}",
+                        problems.join("\n- ")
+                    );
+                    let _ = tx.send_blocking(Err(msg));
+                }
+                Ok(_) => {
+                    let final_title = title.unwrap_or_else(|| s.title_entry.text().to_string());
+                    s.title_entry.set_text(&final_title);
+                    s.editor.set_text(&code_for_play);
+                    {
+                        let mut st = s.state.borrow_mut();
+                        st.active_title = final_title.clone();
+                        st.queue = None;
+                        st.single_started_at = Some(Instant::now());
+                        st.single_evolve_triggered = false;
+                        st.followed_code = Some(code_for_play.clone());
+                        push_recent_title(&mut st.recent_titles, &final_title);
+                    }
+                    s.refresh_queue_ui();
+                    s.refresh_bpm_badge();
+
+                    let weak2 = Rc::downgrade(&s);
+                    let title_reply = final_title.clone();
+                    s.engine.play(&code_for_play, transition, cycles, move |play_res| {
+                        let _ = weak2.upgrade();
+                        match play_res {
+                            Ok(()) => {
+                                let _ = tx.send_blocking(Ok(format!("Playing \"{title_reply}\".")));
+                            }
+                            Err(err) => {
+                                let _ = tx.send_blocking(Err(format!("Playback failed: {err}")));
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    fn agent_queue_set(
+        self: &Rc<Self>,
+        sections: Vec<SetSectionSpec>,
+        mode: QueueMode,
+        tx: async_channel::Sender<Result<String, String>>,
+    ) {
+        self.validate_sections_seq(sections, 0, Vec::new(), mode, tx);
+    }
+
+    fn validate_sections_seq(
+        self: &Rc<Self>,
+        sections: Vec<SetSectionSpec>,
+        idx: usize,
+        mut errors: Vec<String>,
+        mode: QueueMode,
+        tx: async_channel::Sender<Result<String, String>>,
+    ) {
+        if idx >= sections.len() {
+            if !errors.is_empty() {
+                let msg =
+                    format!("Queued nothing — fix these problems and call queue_set again:\n- {}", errors.join("\n- "));
+                let _ = tx.send_blocking(Err(msg));
+                return;
+            }
+            self.commit_validated_queue(sections, mode, tx);
+            return;
+        }
+
+        let weak = Rc::downgrade(self);
+        let code = sections[idx].code.clone();
+        self.engine.validate(&code, move |res| {
+            let Some(s) = weak.upgrade() else {
+                let _ = tx.send_blocking(Err("Window closed.".to_string()));
+                return;
+            };
+            match res {
+                Err(e) => errors.push(format!("Section {}: {e}", idx + 1)),
+                Ok(probs) => {
+                    for p in probs {
+                        errors.push(format!("Section {}: {p}", idx + 1));
+                    }
+                }
+            }
+            s.validate_sections_seq(sections, idx + 1, errors, mode, tx);
+        });
+    }
+
+    fn commit_validated_queue(
+        self: &Rc<Self>,
+        sections: Vec<SetSectionSpec>,
+        mode: QueueMode,
+        tx: async_channel::Sender<Result<String, String>>,
+    ) {
+        let count = sections.len();
+        let total_mins: f64 = sections.iter().map(|s| s.minutes).sum();
+
+        if mode == QueueMode::Append {
+            let mut st = self.state.borrow_mut();
+            let playing = st.playback == PlaybackState::Playing;
+            if let Some(q) = st.queue.as_mut() {
+                q.sections.extend(sections);
+                if q.ends_at.is_none() {
+                    let cur_mins = q.sections.get(q.index).map_or(1.5, |s| s.minutes);
+                    q.ends_at = Some(Instant::now() + Duration::from_secs((cur_mins * 60.0).round() as u64));
+                }
+                drop(st);
+                self.refresh_queue_ui();
+                let _ = tx.send_blocking(Ok(format!(
+                    "Appended {count} sections (~{total_mins:.1} min) seamlessly behind the playing section."
+                )));
+                return;
+            } else if playing && !st.active_code.is_empty() {
+                // Upgrade single playing track into a queue with the newly appended sections next.
+                let mut all =
+                    vec![SetSectionSpec { code: st.active_code.clone(), title: st.active_title.clone(), minutes: 1.0 }];
+                all.extend(sections);
+                st.queue = Some(ActiveQueue {
+                    sections: all,
+                    index: 0,
+                    ends_at: Some(Instant::now() + Duration::from_secs(30)),
+                    auto_evolve_requested_for_len: 0,
+                });
+                drop(st);
+                self.refresh_queue_ui();
+                let _ = tx.send_blocking(Ok(format!(
+                    "Appended {count} continuation sections (~{total_mins:.1} min); crossfading next."
+                )));
+                return;
+            }
+        }
+
+        // Replace mode (or nothing currently playing): start section 0 immediately.
+        let opening = sections[0].clone();
+        let first_secs = (opening.minutes * 60.0).round().max(15.0) as u64;
+        {
+            let mut st = self.state.borrow_mut();
+            st.queue = Some(ActiveQueue {
+                sections,
+                index: 0,
+                ends_at: if count > 1 || st.prefs.auto_evolve {
+                    Some(Instant::now() + Duration::from_secs(first_secs))
+                } else {
+                    None
+                },
+                auto_evolve_requested_for_len: 0,
+            });
+            st.active_title = opening.title.clone();
+            st.followed_code = Some(opening.code.clone());
+            push_recent_title(&mut st.recent_titles, &opening.title);
+        }
+
+        self.title_entry.set_text(&opening.title);
+        self.editor.set_text(&opening.code);
+        self.refresh_bpm_badge();
+        self.refresh_queue_ui();
+
+        let style = if self.state.borrow().playback == PlaybackState::Playing {
+            TransitionKind::Blend
+        } else {
+            TransitionKind::Cut
+        };
+        self.engine.play(&opening.code, style, None, move |res| match res {
+            Ok(()) => {
+                let _ = tx.send_blocking(Ok(format!(
+                    "Queued {count} sections (~{total_mins:.1} min) and started \"{}\".",
+                    opening.title
+                )));
+            }
+            Err(err) => {
+                let _ = tx.send_blocking(Err(format!("Failed starting set: {err}")));
+            }
+        });
+    }
+
+    // ── Dialogs ──────────────────────────────────────────────────────────────
+
+    fn show_model_dialog(self: &Rc<Self>) {
+        let (heading, body) = {
+            let st = self.state.borrow();
+            if let Some(m) = st.model.as_ref() {
+                (
+                    omui::tr("Local AI DJ Connected"),
+                    omui::trf(
+                        "Model: {}\nEndpoint: {}\nContext window: {} tokens\n\nAlgorave discovers Omarchy local models (`omarchy models`) and shared local llama-server endpoints (127.0.0.1:9931 / 8080) with zero cloud calls.",
+                        &[&m.display_name, &m.url, &m.context],
+                    ),
+                )
+            } else {
+                let reason = st.model_error.clone().unwrap_or_else(|| omui::tr("No local chat model detected."));
+                (
+                    omui::tr("Set Up a Local AI Model"),
+                    omui::trf(
+                        "{}\n\nTo enable the continuous AI DJ, set up a local text model with:\n  omarchy models use best text\n\nor run any OpenAI-compatible local llama-server on http://127.0.0.1:9931 (or set ALGORAVE_LLM_URL).\n\nAll built-in presets, live code editing, and Strudel audio work even without a local model.",
+                        &[&reason],
+                    ),
+                )
+            }
+        };
+
+        let dialog = Dialog::new(Some(&heading), Some(&body));
+        dialog.add_response("refresh", &omui::tr("Refresh"));
+        dialog.add_response("close", &omui::tr("Close"));
+        dialog.set_default_response("close");
+        dialog.set_close_response("close");
+        let weak = Rc::downgrade(self);
+        dialog.connect_response(move |_, resp| {
+            if resp == "refresh"
+                && let Some(s) = weak.upgrade()
+            {
+                s.refresh_model_async();
+            }
+        });
+        dialog.present(&self.window);
+    }
+
+    fn show_skills_dialog(self: &Rc<Self>) {
+        let dialog = Dialog::new(Some(&omui::tr("Built-In Strudel Skills")), None);
+        dialog.set_content_size(760, 560);
+
+        let container = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(8).build();
+        let stack = gtk::Stack::builder().vexpand(true).hexpand(true).build();
+
+        for skill in SKILLS {
+            let tv = gtk::TextView::builder()
+                .editable(false)
+                .cursor_visible(false)
+                .monospace(true)
+                .wrap_mode(gtk::WrapMode::WordChar)
+                .css_classes(["skill-viewer", "monospace"])
+                .build();
+            tv.buffer().set_text(skill.body);
+            let scroll = gtk::ScrolledWindow::builder()
+                .vexpand(true)
+                .hexpand(true)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::Automatic)
+                .child(&tv)
+                .build();
+            let short_tab = match skill.topic {
+                "vocabulary" => omui::tr("Vocabulary"),
+                "composition" => omui::tr("Composition"),
+                "genres" => omui::tr("Genres"),
+                "transitions" => omui::tr("Transitions"),
+                other => other.to_string(),
+            };
+            stack.add_titled(&scroll, Some(skill.topic), &short_tab);
+        }
+
+        let tabs = omui::tabs(&stack);
+        container.append(&tabs);
+        container.append(&stack);
+        dialog.set_extra_child(Some(&container.upcast::<gtk::Widget>()));
+        dialog.add_response("close", &omui::tr("Close"));
+        dialog.set_close_response("close");
+        dialog.present(&self.window);
+    }
+}
+
+fn count_children(container: &gtk::Box) -> usize {
+    let mut n = 0;
+    let mut child = container.first_child();
+    while let Some(w) = child {
+        n += 1;
+        child = w.next_sibling();
+    }
+    n
+}
+
+fn push_recent_title(recent: &mut Vec<String>, title: &str) {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if recent.last().map(String::as_str) == Some(trimmed) {
+        return;
+    }
+    recent.push(trimmed.to_string());
+    if recent.len() > MAX_HISTORY_TITLES {
+        recent.remove(0);
+    }
+}

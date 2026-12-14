@@ -1,0 +1,24 @@
+{
+  "name": "algorave-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@strudel/core": "1.3.0",
+    "@strudel/mini": "1.3.0",
+    "@strudel/tonal": "1.3.0",
+    "@strudel/webaudio": "1.4.0",
+    "acorn": "^8.19.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.0"
+  }
+}

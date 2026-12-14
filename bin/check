@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> 1/4 Strudel engine typecheck & real-engine tests"
+(cd engine && pnpm run typecheck && pnpm test)
+
+echo "==> 2/4 Rust format & clippy"
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+
+echo "==> 3/4 Rust unit & integration tests"
+cargo test
+
+echo "==> 4/4 Headless Broadway QA"
+if [[ -z "${ALGORAVE_QA_SHOT_DIR:-}" ]]; then
+  TMP_SHOTS="$(mktemp -d)"
+  trap 'rm -rf "$TMP_SHOTS"' EXIT
+  ALGORAVE_QA_SHOT_DIR="$TMP_SHOTS" bash dev/qa.sh
+else
+  bash dev/qa.sh
+fi
+
+echo "All checks passed."

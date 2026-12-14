@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Algorave
+Comment=Live-coding music studio with Strudel and a continuous local AI DJ
+Exec=algorave
+Icon=algorave
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=strudel;algorave;music;livecoding;synth;ai;
+StartupWMClass=algorave

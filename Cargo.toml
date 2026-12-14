@@ -1,0 +1,42 @@
+[package]
+name = "algorave"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT"
+description = "Native Omarchy live-coding algorave studio with Strudel Web Audio and a continuous local AI DJ"
+repository = "https://github.com/ferdousbhai/algorave"
+publish = false
+
+[[bin]]
+name = "algorave"
+path = "src/main.rs"
+
+[dependencies]
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "b9aef53c9ae26f8fe44e30f346a55b1f4aef9e84" }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
+webkit6 = { version = "0.6.1", features = ["v2_50"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["gzip", "rustls"] }
+dirs = "6"
+async-channel = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tiny_http = "0.12"
+
+[features]
+# Scripted headless Broadway QA (dev/qa.sh). Leave off in release builds.
+qa = ["omui/qa"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,7 @@
+/target
+/engine/node_modules
+/dist
+__pycache__/
+*.pyc
+*.pkg.tar.zst
+*.png
