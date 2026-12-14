@@ -33,6 +33,7 @@ struct VisState {
     danger: Rgb,
     light: bool,
     radius: i32,
+    last_meta: String,
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +96,7 @@ impl Visualizer {
             danger: parse_hex(&tokens.danger).unwrap_or((0.95, 0.35, 0.45)),
             light: tokens.light,
             radius: theme.radius(),
+            last_meta: String::new(),
         }));
 
         let root = gtk::Box::builder()
@@ -238,15 +240,23 @@ impl Visualizer {
     }
 
     fn update_meta(&self) {
-        let st = self.state.borrow();
-        if !st.playback.is_active() {
-            self.meta_label.set_label(&omui::tr("Press Play or pick a vibe"));
-            return;
+        let next = {
+            let st = self.state.borrow();
+            if !st.playback.is_active() {
+                omui::tr("Press Play or pick a vibe")
+            } else {
+                let bpm_str = st.bpm.map(|b| omui::trf("{} BPM", &[&b])).unwrap_or_else(|| omui::tr("120 BPM"));
+                let cyc = format!("{:.1}", st.cycle);
+                let cyc_str = omui::trf("Cycle {}", &[&cyc]);
+                format!("{bpm_str}  ·  {cyc_str}")
+            }
+        };
+        let mut st = self.state.borrow_mut();
+        if st.last_meta != next {
+            st.last_meta = next.clone();
+            drop(st);
+            self.meta_label.set_label(&next);
         }
-        let bpm_str = st.bpm.map(|b| omui::trf("{} BPM", &[&b])).unwrap_or_else(|| omui::tr("120 BPM"));
-        let cyc = format!("{:.1}", st.cycle);
-        let cyc_str = omui::trf("Cycle {}", &[&cyc]);
-        self.meta_label.set_label(&format!("{bpm_str}  ·  {cyc_str}"));
     }
 }
 
@@ -269,27 +279,15 @@ fn draw_visualizer(cr: &cairo::Context, w: f64, h: f64, st: &VisState) {
     let turn = st.cycle * 2.0 * PI;
     let transitioning = st.playback == PlaybackState::Transitioning;
 
-    // Composite inside an offscreen group so additive light blending and outer edge
-    // feathering stay spotless on every Omarchy dark and light theme.
-    cr.push_group();
-    cr.set_operator(if pal.light { cairo::Operator::Over } else { cairo::Operator::Add });
+    // Render directly onto the target surface (no per-frame offscreen push_group/mask
+    // allocation on HiDPI displays); every layer naturally feathers to zero at the edges.
+    cr.set_operator(cairo::Operator::Over);
 
     draw_ambient_air(cr, w, h, mid_y, pal, pulse);
     draw_harmonic_ribbons(cr, w, h, mid_y, pal, st, turn, pulse, transitioning);
     draw_spectrum_field(cr, w, h, mid_y, pal, st);
     draw_oscilloscope_trace(cr, w, h, mid_y, pal, st, pulse);
     draw_floating_motes(cr, w, h, mid_y, pal, energy, turn);
-
-    let _ = cr.pop_group_to_source();
-    cr.set_operator(cairo::Operator::Over);
-
-    // Smooth horizontal edge mist over the outer 9% of width so the field floats unboxed.
-    let mask = cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
-    mask.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
-    mask.add_color_stop_rgba(0.09, 0.0, 0.0, 0.0, 1.0);
-    mask.add_color_stop_rgba(0.91, 0.0, 0.0, 0.0, 1.0);
-    mask.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 0.0);
-    let _ = cr.mask(&mask);
 }
 
 fn draw_idle_horizon(cr: &cairo::Context, w: f64, h: f64, mid_y: f64, pal: LuminousPalette) {
@@ -357,7 +355,7 @@ fn draw_harmonic_ribbons(
     transitioning: bool,
 ) {
     let amp_max = h * 0.40;
-    let steps = 88usize;
+    let steps = 64usize;
     let tones = [pal.cool, pal.warm, pal.phase];
     let band_levels = [
         (0.14 + st.high_energy * 0.86).clamp(0.14, 1.0),
@@ -449,7 +447,9 @@ fn draw_spectrum_field(cr: &cairo::Context, w: f64, h: f64, mid_y: f64, pal: Lum
 
     for (idx, &level) in st.display.iter().enumerate() {
         let u = (idx as f64 + 0.5) / (bars as f64);
-        let edge_lift = 0.40 + 0.60 * (PI * u).sin().powf(0.55);
+        let edge_sin = (PI * u).sin();
+        let edge_lift = 0.40 + 0.60 * edge_sin.powf(0.55);
+        let edge_alpha = edge_sin.powf(0.35);
         let scaled = (level * edge_lift).clamp(0.0, 1.0);
         let half_h = (scaled * bar_amp).max(1.2);
         let x = (idx as f64) * step + (step - bar_w) * 0.5;
@@ -457,22 +457,16 @@ fn draw_spectrum_field(cr: &cairo::Context, w: f64, h: f64, mid_y: f64, pal: Lum
         let total_h = half_h * 2.0;
 
         let bar_rgb = spectrum_color(pal, u);
-        let tip_rgb = lerp_rgb(bar_rgb, pal.core, 0.40 * scaled);
-        let center_a = if pal.light { 0.22 + 0.40 * scaled } else { 0.16 + 0.44 * scaled };
-        let tip_a = if pal.light { 0.04 + 0.22 * scaled } else { 0.03 + 0.26 * scaled };
+        let body_rgb = lerp_rgb(bar_rgb, pal.core, 0.18 * scaled);
+        let body_a = (if pal.light { 0.22 + 0.44 * scaled } else { 0.20 + 0.52 * scaled }) * edge_alpha;
 
-        let grad = cairo::LinearGradient::new(0.0, y, 0.0, y + total_h);
-        grad.add_color_stop_rgba(0.0, tip_rgb.0, tip_rgb.1, tip_rgb.2, tip_a);
-        grad.add_color_stop_rgba(0.5, bar_rgb.0, bar_rgb.1, bar_rgb.2, center_a);
-        grad.add_color_stop_rgba(1.0, tip_rgb.0, tip_rgb.1, tip_rgb.2, tip_a);
-
+        cr.set_source_rgba(body_rgb.0, body_rgb.1, body_rgb.2, body_a);
         cr.new_path();
         if cap_r > 0.0 && total_h > cap_r * 2.0 {
             rounded_rect(cr, x, y, bar_w, total_h, cap_r);
         } else {
             cr.rectangle(x, y, bar_w, total_h);
         }
-        let _ = cr.set_source(&grad);
         let _ = cr.fill();
 
         // Gravity peak-hold micro-glint floating cleanly above/below active bars.
@@ -480,7 +474,7 @@ fn draw_spectrum_field(cr: &cairo::Context, w: f64, h: f64, mid_y: f64, pal: Lum
         if peak_lvl > 0.08 {
             let peak_off = (peak_lvl * bar_amp).max(half_h + 2.5);
             let glint_h = 1.8;
-            let glint_a = ((peak_lvl - 0.05) * if pal.light { 0.72 } else { 0.85 }).clamp(0.0, 0.9);
+            let glint_a = ((peak_lvl - 0.05) * if pal.light { 0.72 } else { 0.85 } * edge_alpha).clamp(0.0, 0.9);
             let (cr_, cg, cb) = pal.core;
             cr.set_source_rgba(cr_, cg, cb, glint_a);
             if cap_r > 0.0 {

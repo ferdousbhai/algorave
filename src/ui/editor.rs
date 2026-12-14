@@ -172,6 +172,10 @@ impl PatternEditor {
         self.buffer.remove_tag(&self.tag_active, &start, &end);
     }
 
+    pub fn ranges_equal(&self, ranges: &[(usize, usize)]) -> bool {
+        *self.last_ranges.borrow() == ranges
+    }
+
     /// Highlight active mini-notation character spans reported by Strudel's `hap.context.locations`.
     /// Offsets arrive as UTF-16 code units from JS; convert cleanly to GTK Unicode char offsets.
     pub fn set_playback_highlights(&self, ranges: &[(usize, usize)]) {

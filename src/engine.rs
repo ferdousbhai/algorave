@@ -13,6 +13,7 @@ use gtk::{gio, glib, prelude::*};
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Once};
 use webkit6::prelude::*;
@@ -99,9 +100,55 @@ fn use_silent_fake() -> bool {
     cfg!(feature = "qa") || std::env::var("ALGORAVE_FAKE_AUDIO").is_ok_and(|v| v == "1")
 }
 
+/// Locates the user's native PipeWire socket (`$PIPEWIRE_RUNTIME_DIR` / `$XDG_RUNTIME_DIR/pipewire-0`).
+fn pipewire_socket_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("PIPEWIRE_RUNTIME_DIR").or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))?;
+    let name = std::env::var_os("PIPEWIRE_REMOTE").filter(|s| !s.is_empty()).unwrap_or_else(|| "pipewire-0".into());
+    let path = PathBuf::from(runtime).join(name);
+    path.exists().then_some(path)
+}
+
+/// Configures WebKitGTK's GStreamer WebAudio pipeline before GTK/WebKit spawns worker threads.
+///
+/// On PipeWire DSP filter-chain sinks (such as Asahi MacBook Pro's `j316-convolver`), two
+/// WebKitGTK 2.54 bugs break default playback:
+/// 1. `AudioDestination::maxChannelCount()` queries scalar `channels` caps and gets `0` against
+///    PipeWire's int-range caps, breaking Superdough's destination setup.
+/// 2. `pulsesink` via `pipewire-pulse` runs with 50ms `buffer-time` and 20ms skew-slaving, which
+///    continuously resets against high-latency DSP sinks and outputs silence.
+///
+/// Promoting native `pipewiresink` (and exposing the PipeWire socket inside WebKit's sandbox)
+/// delivers a single direct, zero-dropout native PipeWire stream.
+pub fn configure_audio_env() {
+    if use_silent_fake() {
+        return;
+    }
+    // SAFETY: Called once from `main()` before GTK, WebKit, or any worker threads are started.
+    unsafe {
+        if std::env::var_os("WEBKIT_GST_MAX_NUMBER_OF_AUDIO_OUTPUT_CHANNELS").is_none() {
+            std::env::set_var("WEBKIT_GST_MAX_NUMBER_OF_AUDIO_OUTPUT_CHANNELS", "2");
+        }
+        if pipewire_socket_path().is_some() {
+            match std::env::var("GST_PLUGIN_FEATURE_RANK") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    if !existing.contains("pipewiresink") {
+                        std::env::set_var("GST_PLUGIN_FEATURE_RANK", format!("{existing},pipewiresink:MAX"));
+                    }
+                }
+                _ => {
+                    std::env::set_var("GST_PLUGIN_FEATURE_RANK", "pipewiresink:MAX");
+                }
+            }
+        }
+    }
+}
+
 fn register_algorave_scheme(cache: Arc<SampleCache>) {
     SCHEME_REGISTERED.call_once(move || {
         let ctx = webkit6::WebContext::default().expect("WebKit default context");
+        if let Some(pw_sock) = pipewire_socket_path() {
+            ctx.add_path_to_sandbox(&pw_sock, false);
+        }
         let cache_for_scheme = cache.clone();
         ctx.register_uri_scheme("algorave", move |req| {
             let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();

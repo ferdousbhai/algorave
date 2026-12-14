@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 
 const SUPERDOUGH_MODULE_SUFFIX = "/superdough/dist/index.mjs";
+const STRUDEL_WEBAUDIO_SUFFIX = "/@strudel/webaudio/dist/index.mjs";
 const EMBEDDED_WORKLET =
   /\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*"data:text\/javascript;base64,([A-Za-z0-9+/=]+)"/;
 // WebKitGTK + PipeWire filter-chain sinks can report destination.maxChannelCount === 0
@@ -35,27 +36,34 @@ function sameOriginSuperdoughWorklet(): Plugin {
       },
     }),
     transform(code, id) {
-      if (!id.split("?")[0]?.endsWith(SUPERDOUGH_MODULE_SUFFIX)) return;
-      const match = EMBEDDED_WORKLET.exec(code);
-      if (!match?.[1] || !match[2]) {
-        this.error("Could not find superdough's embedded AudioWorklet.");
-      }
+      const cleanId = id.split("?")[0] ?? "";
+      const isSuperdough = cleanId.endsWith(SUPERDOUGH_MODULE_SUFFIX);
+      const isWebaudio = cleanId.endsWith(STRUDEL_WEBAUDIO_SUFFIX);
+      if (!isSuperdough && !isWebaudio) return;
 
-      workletSource = Buffer.from(match[2], "base64").toString("utf8");
-      if (!workletSource.includes("registerProcessor")) {
-        this.error("Superdough's embedded AudioWorklet is not a processor module.");
-      }
+      let transformed = code;
+      if (isSuperdough) {
+        const match = EMBEDDED_WORKLET.exec(transformed);
+        if (!match?.[1] || !match[2]) {
+          this.error("Could not find superdough's embedded AudioWorklet.");
+        }
 
-      const declaration = match[0];
-      const replacement = declaration.replace(
-        /"data:text\/javascript;base64,[A-Za-z0-9+/=]+"/,
-        JSON.stringify("algorave://app/superdough-worklets.js"),
-      );
-      let transformed = code.replace(declaration, replacement);
+        workletSource = Buffer.from(match[2], "base64").toString("utf8");
+        if (!workletSource.includes("registerProcessor")) {
+          this.error("Superdough's embedded AudioWorklet is not a processor module.");
+        }
+
+        const declaration = match[0];
+        const replacement = declaration.replace(
+          /"data:text\/javascript;base64,[A-Za-z0-9+/=]+"/,
+          JSON.stringify("algorave://app/superdough-worklets.js"),
+        );
+        transformed = transformed.replace(declaration, replacement);
+      }
 
       const channelMatch = DEST_CHANNEL_ASSIGN.exec(transformed);
       if (!channelMatch?.[1] || !channelMatch[2]) {
-        this.error("Could not find superdough's destination channelCount assignment.");
+        this.error(`Could not find destination channelCount assignment in ${cleanId}.`);
       }
       const [, ctxVar, maxVar] = channelMatch;
       transformed = transformed.replace(

@@ -36,6 +36,7 @@ fn main() -> gtk::glib::ExitCode {
         }
     }
 
+    engine::configure_audio_env();
     cli::ensure_skill();
     omui::i18n::register_all(&[("en", include_str!("i18n/en.json"))]);
 

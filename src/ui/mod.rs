@@ -1204,12 +1204,14 @@ impl Studio {
             }
             EngineEvent::Frame(frame) => {
                 self.visualizer.push_frame(&frame);
-                let show_hl = {
-                    let st = self.state.borrow();
-                    st.playback == PlaybackState::Playing && self.editor.text().trim() == st.active_code.trim()
-                };
-                if show_hl {
-                    self.editor.set_playback_highlights(&frame.ranges);
+                if !self.editor.ranges_equal(&frame.ranges) {
+                    let show_hl = {
+                        let st = self.state.borrow();
+                        st.playback == PlaybackState::Playing && self.editor.text().trim() == st.active_code.trim()
+                    };
+                    if show_hl {
+                        self.editor.set_playback_highlights(&frame.ranges);
+                    }
                 }
             }
             EngineEvent::Error(err) => {
