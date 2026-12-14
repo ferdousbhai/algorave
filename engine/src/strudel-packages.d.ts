@@ -84,10 +84,13 @@ declare module "@strudel/webaudio" {
     aliases: Record<string, string | readonly string[]>,
   ): Promise<void>;
   export function getAudioContext(): AudioContext;
+  export function setAudioContext(context: AudioContext | null): void;
   export function getSound(name: string): RegisteredSound | undefined;
   export function getSuperdoughAudioController(): {
     output: { destinationGain: GainNode };
   };
+  export function setSuperdoughAudioController(controller: unknown): void;
+  export function resetGlobalEffects(): void;
   export function initAudio(): Promise<void>;
   export function registerSynthSounds(): Promise<void>;
   export function registerZZFXSounds(): void;

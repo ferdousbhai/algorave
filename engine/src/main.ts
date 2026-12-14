@@ -10,7 +10,10 @@ import {
   getSuperdoughAudioController,
   initAudio,
   registerZZFXSounds,
+  resetGlobalEffects,
   samples,
+  setAudioContext,
+  setSuperdoughAudioController,
   soundAlias,
   soundMap,
   type StrudelHap,
@@ -72,7 +75,11 @@ const VALIDATION_CYCLES = 4;
 const SPECTRUM_BARS = 48;
 const WAVEFORM_POINTS = 64;
 const FRAME_INTERVAL_MS = 33;
+const HIGHLIGHT_EVERY_N_FRAMES = 3;
 const TRANSITION_POLL_MS = 50;
+const WATCHDOG_INTERVAL_MS = 1000;
+const WATCHDOG_STALL_TICKS = 3;
+const RECOVERY_COOLDOWN_MS = 5000;
 
 async function resumeWithin(ctx: AudioContext, timeoutMs: number): Promise<void> {
   if (ctx.state === "running" || ctx.state === "closed") return;
@@ -108,6 +115,13 @@ class AlgoraveEngine {
   private cancelCycleWait: (() => void) | null = null;
   private visible = true;
   private frameTimer: number | null = null;
+  private frameCounter = 0;
+  private lastRanges: [number, number][] = [];
+  private watchdogTimer: number | null = null;
+  private lastWatchdogTime = -1;
+  private stalledTicks = 0;
+  private recovering = false;
+  private lastRecoveryAt = 0;
   private ambient = new AmbientMixer();
 
   private bins = new Uint8Array(0);
@@ -402,6 +416,7 @@ class AlgoraveEngine {
           this.activePattern = transitionPattern;
           this.ambient.setAudible(true, this.audioCtx, this.mediaDest);
           this.startTelemetry();
+          this.startWatchdog();
           const reached = await this.waitForCycle(startCycle + durationCycles, op);
           if (!reached || op !== this.operationId) {
             return { ok: false, error: "Cancelled" };
@@ -417,6 +432,7 @@ class AlgoraveEngine {
       this.lastError = null;
       this.ambient.setAudible(true, this.audioCtx, this.mediaDest);
       this.startTelemetry();
+      this.startWatchdog();
       this.emitState();
       return { ok: true };
     } catch (err) {
@@ -431,6 +447,7 @@ class AlgoraveEngine {
         this.lastError = message;
         this.ambient.setAudible(false, this.audioCtx, this.mediaDest);
         this.stopTelemetry();
+        this.stopWatchdog();
       }
       this.emitState();
       return { ok: false, error: message };
@@ -447,8 +464,10 @@ class AlgoraveEngine {
     this.playbackState = "stopped";
     this.lastError = null;
     this.ambient.setAudible(false, this.audioCtx, this.mediaDest);
-    this.mediaAudio?.pause();
+    // Keep the MediaStream <audio> element live rather than calling pause(), because
+    // pausing WebKitGTK's live playbin drifts its clock relative to MediaStreamAudioDestinationNode.
     this.stopTelemetry();
+    this.stopWatchdog();
     this.emitState();
   }
 
@@ -490,10 +509,147 @@ class AlgoraveEngine {
       window.clearInterval(this.frameTimer);
       this.frameTimer = null;
     }
+    this.frameCounter = 0;
+    this.lastRanges = [];
+  }
+
+  private startWatchdog(): void {
+    this.lastWatchdogTime = this.audioCtx?.currentTime ?? -1;
+    this.stalledTicks = 0;
+    if (this.watchdogTimer !== null) return;
+    this.watchdogTimer = window.setInterval(() => {
+      void this.checkAudioClock();
+    }, WATCHDOG_INTERVAL_MS);
+  }
+
+  private stopWatchdog(): void {
+    if (this.watchdogTimer !== null) {
+      window.clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    this.lastWatchdogTime = -1;
+    this.stalledTicks = 0;
+  }
+
+  /** Detect frozen WebKitGTK AudioContext clocks (e.g. after screen lock or DPMS sleep) and self-heal. */
+  private async checkAudioClock(): Promise<void> {
+    const active =
+      this.playbackState === "playing" || this.playbackState === "transitioning";
+    if (!active) {
+      this.stopWatchdog();
+      return;
+    }
+    if (this.recovering || !this.audioCtx) return;
+
+    const now = this.audioCtx.currentTime;
+    const running = this.audioCtx.state === "running";
+    if (running && now > this.lastWatchdogTime + 0.001) {
+      this.lastWatchdogTime = now;
+      this.stalledTicks = 0;
+      if (this.mediaAudio && (this.mediaAudio.paused || this.mediaAudio.ended)) {
+        if (this.mediaDest) this.mediaAudio.srcObject = this.mediaDest.stream;
+        void this.mediaAudio.play().catch(() => {});
+      }
+      return;
+    }
+
+    this.stalledTicks++;
+    if (this.stalledTicks === 1) {
+      void this.audioCtx.resume().catch(() => {});
+      if (this.mediaAudio) {
+        if (this.mediaAudio.ended && this.mediaDest) {
+          this.mediaAudio.srcObject = this.mediaDest.stream;
+        }
+        void this.mediaAudio.play().catch(() => {});
+      }
+      return;
+    }
+
+    if (
+      this.stalledTicks >= WATCHDOG_STALL_TICKS &&
+      Date.now() - this.lastRecoveryAt >= RECOVERY_COOLDOWN_MS
+    ) {
+      await this.recoverAudioContext();
+    }
+  }
+
+  private async teardownAudioGraph(): Promise<void> {
+    hush();
+    this.ambient.stop();
+    if (this.mediaAudio) {
+      try {
+        this.mediaAudio.pause();
+        this.mediaAudio.srcObject = null;
+        this.mediaAudio.remove();
+      } catch {
+        // Ignore teardown errors.
+      }
+      this.mediaAudio = null;
+    }
+    this.mediaDest = null;
+    this.analyser = null;
+    if (this.audioCtx && this.audioCtx.state !== "closed") {
+      await this.audioCtx.close().catch(() => {});
+    }
+    this.audioCtx = null;
+    this.repl = null;
+    this.initPromise = null;
+    try {
+      setSuperdoughAudioController(null);
+      setAudioContext(null);
+      resetGlobalEffects();
+    } catch {
+      // Ignore superdough reset errors.
+    }
+  }
+
+  private async recoverAudioContext(): Promise<void> {
+    if (this.recovering) return;
+    this.recovering = true;
+    this.lastRecoveryAt = Date.now();
+    this.stalledTicks = 0;
+    const resumeCode = this.activeCode;
+    const wasActive =
+      this.playbackState === "playing" || this.playbackState === "transitioning";
+    try {
+      await this.teardownAudioGraph();
+      await this.ensureInitialized();
+      if (this.audioCtx && this.audioCtx.state !== "running") {
+        await resumeWithin(this.audioCtx, 2_000);
+      }
+      if (this.mediaAudio && this.mediaAudio.paused) {
+        void this.mediaAudio.play().catch(() => {});
+      }
+      if (wasActive && resumeCode.trim() && this.repl) {
+        const candidate = this.interpret(resumeCode);
+        if (candidate) {
+          await this.repl.setPattern(candidate, true);
+          this.activePattern = candidate;
+          this.playbackState = "playing";
+          this.ambient.setAudible(true, this.audioCtx, this.mediaDest);
+          this.lastWatchdogTime = this.audioCtx?.currentTime ?? -1;
+          this.emitState();
+        }
+      }
+    } catch (err) {
+      console.warn("[Algorave] Audio context recovery failed:", err);
+    } finally {
+      this.recovering = false;
+    }
+  }
+
+  onVisibilityChange(): void {
+    if (typeof document !== "undefined" && !document.hidden) {
+      const active =
+        this.playbackState === "playing" || this.playbackState === "transitioning";
+      if (active) {
+        void this.checkAudioClock();
+      }
+    }
   }
 
   private emitFrame(): void {
-    if (!this.visible) return;
+    if (!this.visible || (typeof document !== "undefined" && document.hidden)) return;
     const active =
       this.playbackState === "playing" || this.playbackState === "transitioning";
     if (!active) {
@@ -531,19 +687,23 @@ class AlgoraveEngine {
       rms = Math.sqrt(sumSq / WAVEFORM_POINTS);
     }
 
-    let ranges: [number, number][] = [];
     const cycle = getTime();
     const cps = Number(getCps()) || 0.5;
     if (this.activePattern && this.playbackState === "playing") {
-      try {
-        const haps = this.activePattern
-          .queryArc(cycle - 1, cycle + 1, { _cps: cps, cyclist: "algorave-highlight" })
-          .filter((hap) => hap.isActive?.(cycle));
-        ranges = sourceRangesFromHaps(haps);
-      } catch {
-        ranges = [];
+      if (this.frameCounter % HIGHLIGHT_EVERY_N_FRAMES === 0) {
+        try {
+          const haps = this.activePattern
+            .queryArc(cycle, cycle + 0.005, { _cps: cps, cyclist: "algorave-highlight" })
+            .filter((hap) => hap.isActive?.(cycle));
+          this.lastRanges = sourceRangesFromHaps(haps);
+        } catch {
+          this.lastRanges = [];
+        }
       }
+    } else {
+      this.lastRanges = [];
     }
+    this.frameCounter++;
 
     this.post({
       type: "frame",
@@ -552,7 +712,7 @@ class AlgoraveEngine {
       rms,
       cycle,
       cps,
-      ranges,
+      ranges: this.lastRanges,
     });
   }
 
@@ -648,6 +808,9 @@ window.addEventListener("error", (ev) => {
 window.addEventListener("unhandledrejection", (ev) => {
   const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
   engine.post({ type: "error", error: reason });
+});
+document.addEventListener("visibilitychange", () => {
+  engine.onVisibilityChange();
 });
 
 // Boot audio & sound registry eagerly on page load (media-playback-requires-user-gesture=false).

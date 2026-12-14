@@ -15,7 +15,7 @@ use crate::presets::{
     LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_beats_per_bar, extract_bpm, match_offline_preset,
 };
 use crate::skills::SKILLS;
-use crate::store::{SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
+use crate::store::{DjBackend, SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
 use editor::PatternEditor;
 use gtk::{glib, prelude::*};
 use omui::{
@@ -234,7 +234,7 @@ impl Studio {
             .css_classes(["flat", "model-pill"])
             .label(omui::tr("Checking model…"))
             .build();
-        omui::i18n::bind_tooltip(&model_button, "Local AI DJ model status");
+        omui::i18n::bind_tooltip(&model_button, "Choose AI DJ engine");
 
         let title_box =
             gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
@@ -1087,41 +1087,83 @@ impl Studio {
             move |res| {
                 let Some(s) = weak.upgrade() else { return };
                 let Ok((local_res, fallback_agent)) = res else { return };
-                let mut st = s.state.borrow_mut();
-                st.default_agent = fallback_agent.clone();
-                match local_res {
-                    Ok(model) => {
-                        let badge = model.badge_label();
-                        st.model = Some(model);
-                        st.model_error = None;
-                        drop(st);
-                        s.model_button.set_label(&badge);
-                        omui::set_class(&s.model_button, "ok", true);
-                        omui::set_class(&s.model_button, "missing", false);
-                    }
-                    Err(err) => {
-                        let idle = !st.agent_running && st.external_sleep_control.is_none();
-                        st.model = None;
-                        st.model_error = Some(err);
-                        drop(st);
-                        if let Some(agent) = fallback_agent {
-                            s.model_button.set_label(&agent.badge_label());
-                            omui::set_class(&s.model_button, "ok", true);
-                            omui::set_class(&s.model_button, "missing", false);
-                        } else {
-                            s.model_button.set_label(&omui::tr("Offline · presets"));
-                            omui::set_class(&s.model_button, "ok", false);
-                            omui::set_class(&s.model_button, "missing", true);
-                            if idle {
-                                s.dj_status_label.set_label(&omui::tr(
-                                    "No local model or default agent — prompts play matching presets. Run `omarchy models use` or `omarchy default agent`.",
-                                ));
-                            }
+                {
+                    let mut st = s.state.borrow_mut();
+                    st.default_agent = fallback_agent;
+                    match local_res {
+                        Ok(model) => {
+                            st.model = Some(model);
+                            st.model_error = None;
+                        }
+                        Err(err) => {
+                            st.model = None;
+                            st.model_error = Some(err);
                         }
                     }
                 }
+                s.update_model_badge();
             },
         );
+    }
+
+    fn update_model_badge(&self) {
+        let (label, ok, idle_hint) = {
+            let st = self.state.borrow();
+            let idle = !st.agent_running && st.external_sleep_control.is_none();
+            match st.prefs.dj_backend {
+                DjBackend::Auto => {
+                    if let Some(model) = st.model.as_ref() {
+                        (model.badge_label(), true, None)
+                    } else if let Some(agent) = st.default_agent.as_ref() {
+                        (agent.badge_label(), true, None)
+                    } else {
+                        let hint = idle.then(|| {
+                            omui::tr(
+                                "No local model or default agent — prompts play matching presets. Run `omarchy models use` or `omarchy default agent`.",
+                            )
+                        });
+                        (omui::tr("Offline · presets"), false, hint)
+                    }
+                }
+                DjBackend::Local => {
+                    if let Some(model) = st.model.as_ref() {
+                        (model.badge_label(), true, None)
+                    } else {
+                        (omui::tr("Local AI offline"), false, None)
+                    }
+                }
+                DjBackend::Cloud => {
+                    if let Some(agent) = st.default_agent.as_ref() {
+                        (agent.badge_label(), true, None)
+                    } else {
+                        (omui::tr("No cloud agent"), false, None)
+                    }
+                }
+            }
+        };
+        self.model_button.set_label(&label);
+        omui::set_class(&self.model_button, "ok", ok);
+        omui::set_class(&self.model_button, "missing", !ok);
+        if let Some(hint) = idle_hint {
+            self.dj_status_label.set_label(&hint);
+        }
+    }
+
+    fn set_dj_backend(&self, backend: DjBackend) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            if st.prefs.dj_backend == backend {
+                false
+            } else {
+                st.prefs.dj_backend = backend;
+                let _ = self.store.save_prefs(&st.prefs);
+                true
+            }
+        };
+        if changed {
+            self.cancel_agent();
+            self.update_model_badge();
+        }
     }
 
     fn on_engine_event(self: &Rc<Self>, ev: EngineEvent) {
@@ -1346,7 +1388,7 @@ impl Studio {
             if st.playback != PlaybackState::Playing {
                 return;
             }
-            let has_ai = st.model.is_some() || st.default_agent.is_some();
+            let has_ai = has_selected_ai(&st);
             st.prefs.auto_evolve
                 && !st.single_evolve_triggered
                 && !st.agent_running
@@ -1368,7 +1410,7 @@ impl Studio {
         let (title, vibe, bpm, has_ai) = {
             let st = self.state.borrow();
             let bpm = extract_bpm(&st.active_code).or_else(|| extract_bpm(&self.editor.text())).unwrap_or(126);
-            (st.active_title.clone(), st.current_vibe.clone(), bpm, st.model.is_some() || st.default_agent.is_some())
+            (st.active_title.clone(), st.current_vibe.clone(), bpm, has_selected_ai(&st))
         };
         if !has_ai {
             let query = if vibe.trim().is_empty() { title } else { vibe };
@@ -1468,13 +1510,14 @@ impl Studio {
         }
 
         // If a live DJ (local or external/default Omarchy agent) is sleeping, wake and steer it immediately!
-        let (local_ctrl, ext_ctrl, known_offline) = {
+        let (local_ctrl, ext_ctrl, backend, known_offline) = {
             let st = self.state.borrow();
-            (
-                st.agent_control.clone(),
-                st.external_sleep_control.clone(),
-                st.model.is_none() && st.default_agent.is_none() && st.model_error.is_some(),
-            )
+            let offline = match st.prefs.dj_backend {
+                DjBackend::Auto => st.model.is_none() && st.default_agent.is_none() && st.model_error.is_some(),
+                DjBackend::Local => st.model.is_none() && st.model_error.is_some(),
+                DjBackend::Cloud => false,
+            };
+            (st.agent_control.clone(), st.external_sleep_control.clone(), st.prefs.dj_backend, offline)
         };
         if let Some(ctrl) = local_ctrl
             && ctrl.is_sleeping()
@@ -1534,16 +1577,27 @@ impl Studio {
 
         let held = omui::hold();
         std::thread::spawn(move || {
-            let mut local_unavailable: Option<String> = None;
-            run_turn(&locator, history.clone(), &prompt_owned, &executor, &control, &mut |ev| {
-                if let AgentEvent::ModelUnavailable(reason) = ev {
-                    local_unavailable = Some(reason);
-                } else {
-                    let _ = tx.send_blocking((ev, None));
+            let try_cloud_reason = if backend == DjBackend::Cloud {
+                Some("No default Omarchy cloud agent configured.".to_string())
+            } else {
+                let mut local_unavailable: Option<String> = None;
+                run_turn(&locator, history.clone(), &prompt_owned, &executor, &control, &mut |ev| {
+                    if let AgentEvent::ModelUnavailable(reason) = ev {
+                        local_unavailable = Some(reason);
+                    } else {
+                        let _ = tx.send_blocking((ev, None));
+                    }
+                });
+                match local_unavailable {
+                    Some(reason) if backend == DjBackend::Local => {
+                        let _ = tx.send_blocking((AgentEvent::ModelUnavailable(reason), None));
+                        return;
+                    }
+                    other => other,
                 }
-            });
+            };
 
-            if let Some(reason) = local_unavailable {
+            if let Some(reason) = try_cloud_reason {
                 if control.is_aborted() {
                     let _ = tx.send_blocking((AgentEvent::Aborted, None));
                     return;
@@ -1647,16 +1701,18 @@ impl Studio {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
                             st.agent_control = None;
-                            st.model = None;
-                            st.model_error = Some(reason);
+                            if st.prefs.dj_backend != DjBackend::Cloud {
+                                st.model = None;
+                                st.model_error = Some(reason);
+                            } else {
+                                st.default_agent = None;
+                            }
                         }
                         s.next_change_btn.set_visible(false);
                         s.dj_spinner.set_visible(false);
                         s.dj_spinner.stop();
                         s.send_button.set_label(&omui::tr("Compose"));
-                        s.model_button.set_label(&omui::tr("Offline · presets"));
-                        omui::set_class(&s.model_button, "ok", false);
-                        omui::set_class(&s.model_button, "missing", true);
+                        s.update_model_badge();
                         if !quiet_auto {
                             s.play_offline_fallback(&prompt_for_fallback, false);
                         }
@@ -1765,6 +1821,7 @@ impl Studio {
             "activeCode": if st.active_code.is_empty() { editor_code } else { st.active_code.clone() },
             "vibe": st.current_vibe,
             "autoEvolve": st.prefs.auto_evolve,
+            "djBackend": st.prefs.dj_backend.as_str(),
             "manualEditSinceLastTool": manual_edit,
             "clock": {
                 "localTime": local_time,
@@ -1838,38 +1895,65 @@ impl Studio {
     // ── Dialogs ──────────────────────────────────────────────────────────────
 
     fn show_model_dialog(self: &Rc<Self>) {
-        let (heading, body) = {
+        let (selected, local_line, cloud_line) = {
             let st = self.state.borrow();
-            if let Some(m) = st.model.as_ref() {
-                (
-                    omui::tr("Local AI DJ Connected"),
-                    omui::trf(
-                        "Model: {}\nEndpoint: {}\nContext window: {} tokens\n\nAlgorave uses your local model by default (`omarchy models` or shared local llama-server on 127.0.0.1:9931 / 8080). If no local model is running, it falls back to your default Omarchy agent (`omarchy default agent`).",
-                        &[&m.display_name, &m.url, &m.context],
-                    ),
-                )
-            } else if let Some(agent) = st.default_agent.as_ref() {
-                let name = agent.display_name();
-                (
-                    omui::tr("Omarchy Default Agent Active"),
-                    omui::trf(
-                        "Fallback agent: {} (`omarchy default agent`)\n\nNo local model server is running right now, so Algorave automatically uses your default Omarchy agent to DJ live via the `algorave` CLI.\n\nTo use a local model instead, run:\n  omarchy models use best text\n\nor start a local OpenAI-compatible server on http://127.0.0.1:9931.",
-                        &[&name],
-                    ),
-                )
-            } else {
-                let reason = st.model_error.clone().unwrap_or_else(|| omui::tr("No local chat model detected."));
-                (
-                    omui::tr("AI DJ & External Agent Setup"),
-                    omui::trf(
-                        "{}\n\nOption 1 — Local model (used by default when running):\n  omarchy models use best text\n(or run any local OpenAI-compatible llama-server on http://127.0.0.1:9931 / ALGORAVE_LLM_URL).\n\nOption 2 — Default Omarchy agent (automatic fallback):\n  omarchy default agent <agy|claude|codex|opencode|pi>\n\nOption 3 — Drive Algorave from any coding agent:\n  algorave skill install\n\nPresets, offline vibe matching, and live Strudel editing work even with no model.",
-                        &[&reason],
-                    ),
-                )
-            }
+            let local_line = match st.model.as_ref() {
+                Some(m) => omui::trf("Local: {} ({} tokens)", &[&m.display_name, &m.context]),
+                None => omui::tr("Local: not running (`omarchy models use`)"),
+            };
+            let cloud_line = match st.default_agent.as_ref() {
+                Some(a) => omui::trf("Cloud: {} (`omarchy default agent`)", &[&a.display_name()]),
+                None => omui::tr("Cloud: not configured (`omarchy default agent`)"),
+            };
+            (st.prefs.dj_backend, local_line, cloud_line)
         };
 
-        let dialog = Dialog::new(Some(&heading), Some(&body));
+        let container = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).build();
+        let switcher = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .homogeneous(true)
+            .css_classes(["sidebar-tabs"])
+            .build();
+
+        let auto_btn = gtk::Button::builder().label(omui::tr("Auto")).css_classes(["flat"]).build();
+        let local_btn = gtk::Button::builder().label(omui::tr("Local AI")).css_classes(["flat"]).build();
+        let cloud_btn = gtk::Button::builder().label(omui::tr("Cloud agent")).css_classes(["flat"]).build();
+        switcher.append(&auto_btn);
+        switcher.append(&local_btn);
+        switcher.append(&cloud_btn);
+
+        let sync_tabs = |active: DjBackend, a: &gtk::Button, l: &gtk::Button, c: &gtk::Button| {
+            omui::set_class(a, "active-tab", active == DjBackend::Auto);
+            omui::set_class(l, "active-tab", active == DjBackend::Local);
+            omui::set_class(c, "active-tab", active == DjBackend::Cloud);
+        };
+        sync_tabs(selected, &auto_btn, &local_btn, &cloud_btn);
+
+        for (btn, target) in
+            [(&auto_btn, DjBackend::Auto), (&local_btn, DjBackend::Local), (&cloud_btn, DjBackend::Cloud)]
+        {
+            let weak = Rc::downgrade(self);
+            let (a, l, c) = (auto_btn.clone(), local_btn.clone(), cloud_btn.clone());
+            btn.connect_clicked(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.set_dj_backend(target);
+                    omui::set_class(&a, "active-tab", target == DjBackend::Auto);
+                    omui::set_class(&l, "active-tab", target == DjBackend::Local);
+                    omui::set_class(&c, "active-tab", target == DjBackend::Cloud);
+                }
+            });
+        }
+
+        let local_lbl = gtk::Label::builder().label(&local_line).xalign(0.0).wrap(true).css_classes(["dim"]).build();
+        let cloud_lbl = gtk::Label::builder().label(&cloud_line).xalign(0.0).wrap(true).css_classes(["dim"]).build();
+
+        container.append(&switcher);
+        container.append(&local_lbl);
+        container.append(&cloud_lbl);
+
+        let dialog = Dialog::new(Some(&omui::tr("AI DJ Engine")), None);
+        dialog.set_extra_child(Some(&container.upcast::<gtk::Widget>()));
         dialog.add_response("refresh", &omui::tr("Refresh"));
         dialog.add_response("close", &omui::tr("Close"));
         dialog.set_default_response("close");
@@ -2086,6 +2170,14 @@ fn count_children(container: &gtk::Box) -> usize {
         child = w.next_sibling();
     }
     n
+}
+
+fn has_selected_ai(st: &StudioState) -> bool {
+    match st.prefs.dj_backend {
+        DjBackend::Auto => st.model.is_some() || st.default_agent.is_some(),
+        DjBackend::Local => st.model.is_some(),
+        DjBackend::Cloud => st.default_agent.is_some(),
+    }
 }
 
 fn is_stop_command(prompt: &str) -> bool {

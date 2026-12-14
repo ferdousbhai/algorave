@@ -29,10 +29,31 @@ impl Default for AmbientSettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DjBackend {
+    #[default]
+    Auto,
+    Local,
+    Cloud,
+}
+
+impl DjBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct StudioPrefs {
     #[serde(default = "default_true")]
     pub auto_evolve: bool,
+    #[serde(default)]
+    pub dj_backend: DjBackend,
     #[serde(default = "default_gain")]
     pub master_gain: f64,
     #[serde(default)]
@@ -57,6 +78,7 @@ impl Default for StudioPrefs {
     fn default() -> Self {
         Self {
             auto_evolve: true,
+            dj_backend: DjBackend::Auto,
             master_gain: 0.9,
             ambient: AmbientSettings::default(),
             last_title: String::new(),
@@ -245,7 +267,9 @@ mod tests {
         let store = Store::new(dir.path().to_path_buf());
         let mut prefs = store.load_prefs();
         assert!(prefs.auto_evolve);
+        assert_eq!(prefs.dj_backend, DjBackend::Auto);
         prefs.auto_evolve = false;
+        prefs.dj_backend = DjBackend::Cloud;
         prefs.ambient.rain = 0.45;
         prefs.master_gain = 0.75;
         store.save_prefs(&prefs).unwrap();

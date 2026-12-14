@@ -8,7 +8,7 @@ use crate::model::ModelLocator;
 use crate::omarchy_agent::discover_default_omarchy_agent;
 use crate::presets::{catalog, format_presets_for_agent};
 use crate::skills::{SKILLS, find_skill, topic_list};
-use crate::store::atomic_write;
+use crate::store::{Store, atomic_write};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -157,9 +157,11 @@ fn run_status(args: &[String]) -> i32 {
         }),
         None => json!({ "available": false }),
     };
+    let prefs = Store::open_default().load_prefs();
     print_json(&json!({
         "running": running,
         "socket": sock.display().to_string(),
+        "djBackend": prefs.dj_backend.as_str(),
         "localModel": model,
         "defaultOmarchyAgent": default_agent,
     }))

@@ -50,7 +50,10 @@ export const {
   getSuperdoughAudioController,
   initAudio,
   registerZZFXSounds,
+  resetGlobalEffects,
   samples,
+  setAudioContext,
+  setSuperdoughAudioController,
   soundAlias,
   soundMap,
 } = webaudio;

@@ -1,5 +1,10 @@
 {"do": "resize", "width": 1160, "height": 760}
 {"do": "wait", "role": "button", "name": "QA Local DJ", "visible": true}
+{"do": "click", "role": "button", "name": "QA Local DJ"}
+{"do": "wait", "role": "dialog", "visible": true}
+{"do": "click", "role": "button", "name": "Cloud agent"}
+{"do": "click", "role": "button", "name": "Auto"}
+{"do": "key", "keys": "Escape"}
 {"do": "click", "role": "button", "name": "Presets"}
 {"do": "wait", "role": "button", "name": "Acid 303 Basement", "visible": true}
 {"do": "click", "role": "button", "name": "Acid 303 Basement"}
