@@ -258,8 +258,11 @@ impl Studio {
         let sidebar_btn = omui::icon_button(omui::icons::name::SIDEBAR, "");
         omui::i18n::bind_tooltip(&sidebar_btn, "Toggle sidebar (Ctrl+B)");
 
-        let model_button =
-            gtk::Button::builder().css_classes(["flat", "model-pill"]).label(omui::tr("Checking model…")).build();
+        let model_button = gtk::Button::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "model-pill"])
+            .label(omui::tr("Checking model…"))
+            .build();
         omui::i18n::bind_tooltip(&model_button, "Local AI DJ model status");
 
         let title_box =
@@ -267,11 +270,17 @@ impl Studio {
         let title_entry = gtk::Entry::builder().text(&initial_title).css_classes(["title-entry"]).build();
         title_entry.update_property(&[gtk::accessible::Property::Label("Pattern title")]);
 
-        let bpm_badge = gtk::Label::builder().css_classes(["bpm-pill", "monospace", "numeric"]).build();
+        let bpm_badge =
+            gtk::Label::builder().valign(gtk::Align::Center).css_classes(["bpm-pill", "monospace", "numeric"]).build();
         title_box.append(&title_entry);
         title_box.append(&bpm_badge);
 
-        let play_button = gtk::Button::builder().css_classes(["suggested-action"]).label(omui::tr("Play")).build();
+        let play_button = gtk::Button::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["suggested-action", "pill", "transport-pill"])
+            .width_request(86)
+            .label(omui::tr("Play"))
+            .build();
         omui::i18n::bind_tooltip(&play_button, "Play or apply pattern (Ctrl+Return)");
 
         let skip_button = omui::icon_button(omui::icons::name::FORWARD, "");
@@ -286,7 +295,7 @@ impl Studio {
         let layers_btn = gtk::MenuButton::builder()
             .icon_name(omui::icons::name::HEADPHONES)
             .popover(&layers_popover)
-            .css_classes(["flat"])
+            .has_frame(false)
             .build();
         omui::i18n::bind_tooltip(&layers_btn, "Ambient noise layers and volume");
 
@@ -346,7 +355,7 @@ impl Studio {
         // ── Main Stage ───────────────────────────────────────────────────────
         let stage = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .spacing(8)
+            .spacing(14)
             .hexpand(true)
             .vexpand(true)
             .css_classes(["stage-pane"])
@@ -392,7 +401,7 @@ impl Studio {
 
         // AI DJ Console & Prompt Bar
         let dj_console =
-            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["dj-console"]).build();
+            gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).css_classes(["dj-console"]).build();
 
         let dj_feed_row =
             gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
@@ -442,7 +451,11 @@ impl Studio {
             .build();
         prompt_entry.update_property(&[gtk::accessible::Property::Label("DJ prompt")]);
 
-        let send_button = gtk::Button::builder().css_classes(["suggested-action"]).label(omui::tr("Compose")).build();
+        let send_button = gtk::Button::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["suggested-action", "pill", "transport-pill"])
+            .label(omui::tr("Compose"))
+            .build();
         omui::i18n::bind_tooltip(&send_button, "Ask the local AI DJ to compose and play");
 
         prompt_row.append(&auto_label);
@@ -1028,7 +1041,7 @@ impl Studio {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["preset-title"])
             .build();
-        let tag = omui::badge(&vibe.tag, "badge");
+        let tag = gtk::Label::builder().label(&vibe.tag).valign(gtk::Align::Center).css_classes(["genre-tag"]).build();
         top.append(&title);
         top.append(&tag);
         let sub = gtk::Label::builder()
@@ -1040,7 +1053,12 @@ impl Studio {
         content.append(&top);
         content.append(&sub);
 
+        let is_playing = {
+            let st = self.state.borrow();
+            st.playback.is_active() && st.current_vibe == vibe.title
+        };
         let btn = gtk::Button::builder().child(&content).css_classes(["flat", "preset-row"]).build();
+        omui::set_class(&btn, "playing", is_playing);
         btn.update_property(&[gtk::accessible::Property::Label(&vibe.title)]);
 
         let prompt = vibe.prompt.clone();
@@ -1049,6 +1067,7 @@ impl Studio {
         btn.connect_clicked(move |_| {
             if let Some(s) = weak.upgrade() {
                 s.state.borrow_mut().current_vibe = title_str.clone();
+                s.refresh_sidebar();
                 s.submit_prompt(&prompt, false);
             }
         });
@@ -1073,7 +1092,12 @@ impl Studio {
         content.append(&title);
         content.append(&sub);
 
+        let is_playing = {
+            let st = self.state.borrow();
+            st.playback.is_active() && st.active_title == preset.title
+        };
         let play_btn = gtk::Button::builder().child(&content).hexpand(true).css_classes(["flat", "preset-row"]).build();
+        omui::set_class(&play_btn, "playing", is_playing);
         play_btn.update_property(&[gtk::accessible::Property::Label(&preset.title)]);
 
         let p_code = preset.code.clone();
@@ -1082,6 +1106,7 @@ impl Studio {
         play_btn.connect_clicked(move |_| {
             if let Some(s) = weak.upgrade() {
                 s.load_and_play_pattern(&p_title, &p_code, TransitionKind::Handoff);
+                s.refresh_sidebar();
             }
         });
 
@@ -1202,10 +1227,15 @@ impl Studio {
                 );
             }
             EngineEvent::State { playback, active_code, error, cycle } => {
-                {
+                let prev_active = {
                     let mut st = self.state.borrow_mut();
+                    let was = st.playback.is_active();
                     st.playback = playback.clone();
                     st.active_code = active_code.clone();
+                    was
+                };
+                if prev_active != playback.is_active() {
+                    self.refresh_sidebar();
                 }
                 let bpm = extract_bpm(&active_code).or_else(|| extract_bpm(&self.editor.text()));
                 self.visualizer.set_state(playback.clone(), bpm, cycle);
@@ -1802,7 +1832,7 @@ impl Studio {
                         }
                     }
                     AgentEvent::ToolStart { summary } => {
-                        while count_children(&s.dj_tools_box) >= 3 {
+                        while count_children(&s.dj_tools_box) >= 2 {
                             if let Some(first) = s.dj_tools_box.first_child() {
                                 s.dj_tools_box.remove(&first);
                             } else {

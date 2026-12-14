@@ -13,7 +13,7 @@ name = "algorave"
 path = "src/main.rs"
 
 [dependencies]
-omui = { git = "https://github.com/ferdousbhai/omui", rev = "b9aef53c9ae26f8fe44e30f346a55b1f4aef9e84" }
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "cb2ee3edab959e51fff0de90a6cb2ad0e46a012e" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_16"] }
 webkit6 = { version = "0.6.1", features = ["v2_50"] }
 serde = { version = "1", features = ["derive"] }

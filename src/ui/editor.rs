@@ -76,12 +76,12 @@ impl PatternEditor {
             .buffer(&buffer)
             .monospace(true)
             .wrap_mode(gtk::WrapMode::WordChar)
-            .left_margin(14)
-            .right_margin(14)
-            .top_margin(12)
-            .bottom_margin(12)
-            .pixels_above_lines(2)
-            .pixels_below_lines(2)
+            .left_margin(2)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(8)
+            .pixels_above_lines(3)
+            .pixels_below_lines(3)
             .css_classes(["pattern-editor", "monospace"])
             .build();
         view.update_property(&[gtk::accessible::Property::Label("Strudel pattern editor")]);
@@ -131,14 +131,20 @@ impl PatternEditor {
     }
 
     fn apply_tokens(&self, tokens: &Tokens) {
+        let number_color = omui::theme::blend(&tokens.text, &tokens.accent, 0.5);
         self.tag_string.set_foreground(Some(&tokens.accent));
         self.tag_comment.set_foreground(Some(&tokens.dim_text));
-        self.tag_keyword.set_foreground(Some(&tokens.success));
+        self.tag_comment.set_style(gtk::pango::Style::Italic);
+        self.tag_keyword.set_foreground(Some(&tokens.text));
         self.tag_keyword.set_weight(600);
-        self.tag_number.set_foreground(Some(&tokens.warning));
-        self.tag_active.set_background(Some(&tokens.accent));
-        self.tag_active.set_foreground(Some(contrast_on(&tokens.accent)));
-        self.tag_active.set_weight(700);
+        self.tag_number.set_foreground(Some(&number_color));
+        if let Ok(mut rgba) = gtk::gdk::RGBA::parse(&tokens.accent) {
+            rgba.set_alpha(0.26);
+            self.tag_active.set_background_rgba(Some(&rgba));
+        } else {
+            self.tag_active.set_background(Some(&tokens.accent));
+        }
+        self.tag_active.set_foreground(None);
     }
 
     pub fn text(&self) -> String {
@@ -278,18 +284,6 @@ impl PatternEditor {
         let e = self.buffer.iter_at_offset(to as i32);
         self.buffer.apply_tag(tag, &s, &e);
     }
-}
-
-fn contrast_on(hex: &str) -> &'static str {
-    let h = hex.trim().strip_prefix('#').unwrap_or("");
-    if h.len() < 6 {
-        return "#0b0b0e";
-    }
-    let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(200) as f64;
-    let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(200) as f64;
-    let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(200) as f64;
-    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    if luma > 140.0 { "#0b0b0e" } else { "#ffffff" }
 }
 
 fn build_utf16_map(text: &str) -> Vec<usize> {

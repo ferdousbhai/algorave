@@ -1,172 +1,307 @@
 /* Algorave stylesheet: strictly uses omui @om_* palette tokens and var(--om-radius*)
-   so every light and dark Omarchy theme and Hyprland rounding setting flows through live. */
+   so every light and dark Omarchy theme and Hyprland rounding setting flows through live.
+   One luminous field (the visualizer), bare code on the canvas, and one raised instrument
+   console (the DJ deck). */
+
+/* ── Header Bar ───────────────────────────────────────────────────────────────────── */
 
 .model-pill {
-  padding: 3px 9px;
-  border-radius: var(--om-radius-small);
-  border: 1px solid @om_border;
-  background-color: @om_surface;
-  font-size: 0.85em;
+  background-color: transparent;
+  border: none;
+  color: @om_dim_text;
+  font-size: 0.82em;
+  min-height: 26px;
+  padding: 2px 10px 2px 20px;
+  background-size: 6px 6px;
+  background-position: 8px 50%;
+  background-repeat: no-repeat;
+}
+
+.model-pill:hover {
+  background-color: alpha(@om_text, 0.06);
+  color: @om_text;
 }
 
 .model-pill.ok {
-  border-color: alpha(@om_success, 0.55);
-  color: @om_success;
+  color: @om_dim_text;
+  background-image: radial-gradient(circle closest-side, @om_success 70%, transparent 82%);
 }
 
 .model-pill.missing {
-  border-color: alpha(@om_warning, 0.55);
-  color: @om_warning;
+  color: @om_dim_text;
+  background-image: radial-gradient(circle closest-side, @om_warning 70%, transparent 82%);
 }
 
 .title-entry {
-  min-width: 180px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  min-width: 196px;
+  min-height: 28px;
   font-weight: 600;
+}
+
+.title-entry:hover {
+  background: alpha(@om_text, 0.05);
+  border-color: transparent;
+}
+
+.title-entry:focus-within {
+  background: @om_raised;
+  border-color: alpha(@om_accent, 0.65);
+  box-shadow: 0 0 0 3px alpha(@om_accent, 0.14);
 }
 
 .bpm-pill {
-  padding: 2px 8px;
-  border-radius: var(--om-radius-small);
-  background-color: alpha(@om_accent, 0.14);
-  color: @om_accent;
-  font-weight: 600;
-  font-size: 0.85em;
+  background: transparent;
+  color: @om_dim_text;
+  font-weight: 500;
+  font-size: 0.82em;
+  letter-spacing: 0.06em;
+  padding: 0 6px;
 }
 
+.transport-pill {
+  min-height: 26px;
+  padding: 2px 16px;
+}
+
+/* ── Sidebar ──────────────────────────────────────────────────────────────────────── */
+
 .sidebar-pane {
-  padding: 8px;
+  padding: 12px 8px;
 }
 
 .sidebar-tabs {
-  margin-bottom: 6px;
+  background: alpha(@om_text, 0.045);
+  border-radius: var(--om-radius);
+  padding: 2px;
+  margin-bottom: 10px;
 }
 
 .sidebar-tabs button {
-  padding: 4px 8px;
-  font-size: 0.88em;
+  background: transparent;
+  border-color: transparent;
+  color: @om_dim_text;
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 0.82em;
+  font-weight: 500;
+}
+
+.sidebar-tabs button:hover {
+  background: alpha(@om_text, 0.05);
+  color: @om_text;
 }
 
 .sidebar-tabs button.active-tab {
-  background-color: alpha(@om_accent, 0.18);
-  color: @om_accent;
-  border-color: alpha(@om_accent, 0.45);
+  background: @om_raised;
+  border-color: transparent;
+  color: @om_text;
+  font-weight: 600;
+  box-shadow: 0 1px 2px alpha(@om_shadow, 0.5);
 }
 
 .preset-row {
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: var(--om-radius-small);
 }
 
+.preset-row:hover {
+  background: alpha(@om_text, 0.05);
+}
+
+.preset-row.playing {
+  background-color: alpha(@om_text, 0.07);
+  background-image: linear-gradient(@om_accent, @om_accent);
+  background-position: 0 50%;
+  background-repeat: no-repeat;
+  background-size: 2px 18px;
+}
+
+.preset-row.playing:dir(rtl) {
+  background-position: 100% 50%;
+}
+
 .preset-title {
+  font-weight: 500;
+}
+
+.preset-row.playing .preset-title {
+  color: @om_text;
   font-weight: 600;
 }
 
 .preset-meta {
-  font-size: 0.82em;
+  font-size: 0.8em;
 }
 
+.genre-tag {
+  color: @om_dim_text;
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* ── Main Stage ───────────────────────────────────────────────────────────────────── */
+
 .stage-pane {
-  padding: 10px 12px 12px 12px;
+  padding: 18px 24px 20px 24px;
 }
 
 .visualizer-card {
-  background-color: @om_surface;
-  border: 1px solid @om_border;
-  border-radius: var(--om-radius);
-  padding: 6px 8px 4px 8px;
+  background: transparent;
+  border: none;
+  padding: 0;
 }
 
 .visualizer-bar {
-  padding: 0 4px 4px 4px;
+  padding: 0 2px 4px 2px;
 }
 
 .vis-status {
-  font-weight: 700;
-  letter-spacing: 0.06em;
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.16em;
 }
 
 .queue-strip {
-  background-color: @om_surface;
-  border: 1px solid @om_border;
-  border-radius: var(--om-radius);
-  padding: 6px 10px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid alpha(@om_text, 0.06);
+  padding: 0 0 8px 0;
 }
 
 .queue-chip {
-  padding: 2px 8px;
-  border-radius: var(--om-radius-small);
-  border: 1px solid @om_border;
-  font-size: 0.85em;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  color: @om_dim_text;
+  font-size: 0.84em;
+  min-height: 24px;
+  padding: 3px 2px;
+  margin-right: 16px;
+}
+
+.queue-chip:hover {
+  background: transparent;
+  color: @om_text;
 }
 
 .queue-chip.current {
-  background-color: @om_accent;
-  color: @om_accent_fg;
-  border-color: @om_accent;
+  background: transparent;
+  color: @om_text;
   font-weight: 600;
+  box-shadow: inset 0 -2px @om_accent;
 }
 
 .editor-frame {
-  border: 1px solid @om_border;
-  border-radius: var(--om-radius);
-  background-color: @om_surface;
+  border: none;
+  background: transparent;
 }
 
 .pattern-editor,
 .pattern-editor text {
-  background-color: @om_surface;
+  background-color: transparent;
   color: @om_text;
-  font-size: 0.98em;
+  font-size: 1.06em;
+  line-height: 1.6;
 }
 
+/* ── AI DJ Console (one raised instrument object, matching ghost-bar's poise) ─────── */
+
 .dj-console {
-  background-color: @om_surface;
-  border: 1px solid @om_border;
+  background-color: @om_raised;
+  border: 1px solid alpha(@om_text, 0.08);
   border-radius: var(--om-radius);
-  padding: 8px 10px;
+  padding: 14px 16px 12px 16px;
+  box-shadow: 0 8px 28px alpha(@om_shadow, 0.55), 0 1px 2px alpha(@om_shadow, 0.4);
+  transition: border-color 160ms ease-out, box-shadow 160ms ease-out;
+}
+
+.dj-console:focus-within {
+  border-color: alpha(@om_accent, 0.55);
+  box-shadow:
+    0 0 0 1px alpha(@om_accent, 0.12),
+    0 0 28px alpha(@om_accent, 0.18),
+    0 8px 28px alpha(@om_shadow, 0.55);
+}
+
+.dj-console entry {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  font-size: 1.06em;
+  min-height: 30px;
+  padding: 0 4px;
+}
+
+.dj-console entry:hover,
+.dj-console entry:focus-within {
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 
 .dj-status-line {
-  font-size: 0.9em;
+  font-size: 0.88em;
 }
 
 .tool-pill {
-  padding: 1px 7px;
+  background: alpha(@om_text, 0.05);
+  border: none;
   border-radius: var(--om-radius-small);
-  border: 1px solid @om_border;
-  font-size: 0.8em;
+  color: @om_dim_text;
+  padding: 2px 8px;
+  font-size: 0.76em;
 }
 
 .tool-pill.ok {
-  border-color: alpha(@om_success, 0.5);
-  color: @om_success;
+  color: @om_dim_text;
 }
 
 .tool-pill.err {
-  border-color: alpha(@om_danger, 0.5);
+  background: alpha(@om_danger, 0.10);
   color: @om_danger;
 }
 
 .nudge-chip {
-  padding: 2px 9px;
-  min-height: 24px;
-  font-size: 0.84em;
+  background: alpha(@om_text, 0.05);
+  border: none;
   border-radius: var(--om-radius-small);
+  color: @om_dim_text;
+  padding: 2px 11px;
+  min-height: 24px;
+  font-size: 0.8em;
+}
+
+.nudge-chip:hover {
+  background: alpha(@om_text, 0.10);
+  color: @om_text;
 }
 
 .wake-chip {
-  border: 1px solid alpha(@om_accent, 0.5);
-  background-color: alpha(@om_accent, 0.14);
+  border: none;
+  background-color: alpha(@om_accent, 0.12);
   color: @om_accent;
   font-weight: 600;
 }
 
+.wake-chip:hover {
+  background-color: alpha(@om_accent, 0.20);
+  color: @om_accent;
+}
+
+/* ── Popovers & Dialogs ───────────────────────────────────────────────────────────── */
+
 .layers-popover {
-  padding: 10px 12px;
-  min-width: 240px;
+  padding: 12px 14px;
+  min-width: 248px;
 }
 
 .skill-viewer {
-  padding: 8px 10px;
+  padding: 10px 12px;
   font-size: 0.92em;
+  line-height: 1.5;
 }
