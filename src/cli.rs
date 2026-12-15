@@ -3,7 +3,7 @@
 //! Commands run before GTK starts: JSON on stdout (Markdown for `guide` and `skill`), 1-line error
 //! on stderr, exit `0` on success and `1` on failure. Only `algorave` / `algorave open` launches the window.
 
-use crate::control::{is_running, send_request, socket_path};
+use crate::control::{DEFAULT_TIMEOUT, is_running, play_timeout, send_request, socket_path};
 use crate::model::ModelLocator;
 use crate::omarchy_agent::discover_default_omarchy_agent;
 use crate::presets::{catalog, format_presets_for_agent};
@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const HELP: &str = "algorave — native Omarchy live-coding Strudel studio & time-aware DJ (JSON CLI)
 
@@ -80,8 +81,23 @@ pub fn run_command(args: &[String]) -> i32 {
     }
 }
 
+fn format_cli_error(msg: &str) -> String {
+    let mut out = String::new();
+    for line in msg.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !out.is_empty() {
+            if out.ends_with(':') {
+                out.push(' ');
+            } else {
+                out.push_str("; ");
+            }
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() { "error".to_string() } else { out }
+}
+
 fn fail(msg: impl AsRef<str>) -> i32 {
-    eprintln!("algorave: {}", msg.as_ref().lines().next().unwrap_or("error"));
+    eprintln!("algorave: {}", format_cli_error(msg.as_ref()));
     1
 }
 
@@ -172,7 +188,7 @@ fn run_simple_rpc(cmd: &str, args: &[String]) -> i32 {
         return fail(format!("usage: algorave {cmd}"));
     }
     let sock = socket_path();
-    match send_request(&sock, &json!({ "cmd": cmd }), false) {
+    match send_request(&sock, &json!({ "cmd": cmd }), Some(DEFAULT_TIMEOUT)) {
         Ok(res) => print_json(&res),
         Err(e) => fail(e),
     }
@@ -206,7 +222,7 @@ fn run_validate(args: &[String]) -> i32 {
         Err(e) => return fail(e),
     };
     let sock = socket_path();
-    match send_request(&sock, &json!({ "cmd": "validate", "code": code }), false) {
+    match send_request(&sock, &json!({ "cmd": "validate", "code": code }), Some(DEFAULT_TIMEOUT)) {
         Ok(res) => {
             let valid = res.get("valid").and_then(Value::as_bool).unwrap_or(false);
             let _ = print_json(&res);
@@ -244,11 +260,11 @@ fn run_play(args: &[String]) -> i32 {
             }
             "--cycles" => {
                 let Some(val) = args.get(i + 1) else {
-                    return fail("--cycles requires an integer (1..32)");
+                    return fail("--cycles requires a positive integer");
                 };
                 match val.parse::<u32>() {
-                    Ok(n) if (1..=32).contains(&n) => cycles = Some(n),
-                    _ => return fail("--cycles must be an integer from 1 to 32"),
+                    Ok(n) if n >= 1 => cycles = Some(n),
+                    _ => return fail("--cycles must be a positive integer (>= 1)"),
                 }
                 i += 2;
             }
@@ -285,7 +301,8 @@ fn run_play(args: &[String]) -> i32 {
     if let Some(c) = cycles {
         req["cycles"] = json!(c);
     }
-    match send_request(&sock, &req, false) {
+    let timeout = play_timeout(&transition, cycles);
+    match send_request(&sock, &req, Some(timeout)) {
         Ok(res) => print_json(&res),
         Err(e) => fail(e),
     }
@@ -301,21 +318,21 @@ fn run_sleep(args: &[String]) -> i32 {
         match args[i].as_str() {
             "--bars" => {
                 let Some(val) = args.get(i + 1) else {
-                    return fail("--bars requires an integer (2..64)");
+                    return fail("--bars requires a positive integer");
                 };
                 match val.parse::<u32>() {
-                    Ok(n) if (2..=64).contains(&n) => bars = Some(n),
-                    _ => return fail("--bars must be an integer from 2 to 64"),
+                    Ok(n) if n >= 1 => bars = Some(n),
+                    _ => return fail("--bars must be a positive integer (>= 1)"),
                 }
                 i += 2;
             }
             "--seconds" => {
                 let Some(val) = args.get(i + 1) else {
-                    return fail("--seconds requires a number (4..180)");
+                    return fail("--seconds requires a positive number");
                 };
                 match val.parse::<f64>() {
-                    Ok(n) if n.is_finite() && (4.0..=180.0).contains(&n) => seconds = Some(n),
-                    _ => return fail("--seconds must be a number from 4 to 180"),
+                    Ok(n) if n.is_finite() && n > 0.0 && Duration::try_from_secs_f64(n).is_ok() => seconds = Some(n),
+                    _ => return fail("--seconds must be a positive finite number"),
                 }
                 i += 2;
             }
@@ -345,7 +362,7 @@ fn run_sleep(args: &[String]) -> i32 {
         req["note"] = json!(n);
     }
     let sock = socket_path();
-    match send_request(&sock, &req, true) {
+    match send_request(&sock, &req, None) {
         Ok(res) => print_json(&res),
         Err(e) => fail(e),
     }
@@ -508,6 +525,21 @@ mod tests {
         assert_eq!(parse_start(&args(&["--version"])), Start::Version);
         assert_eq!(parse_start(&args(&["state"])), Start::Command(args(&["state"])));
         assert_eq!(parse_start(&args(&["skill", "install"])), Start::Command(args(&["skill", "install"])));
+    }
+
+    #[test]
+    fn format_cli_error_preserves_multiline_validation_details_on_one_line() {
+        let multi = "Pattern rejected — fix these and call play again:\n- Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?)\n- Pattern is empty.";
+        let formatted = format_cli_error(multi);
+        assert!(!formatted.contains('\n'));
+        assert!(formatted.contains("sawtoth"));
+        assert!(formatted.contains("sawtooth"));
+        assert!(formatted.contains("Pattern is empty."));
+        assert_eq!(
+            formatted,
+            "Pattern rejected — fix these and call play again: - Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?); - Pattern is empty."
+        );
+        assert_eq!(format_cli_error("   \n\t "), "error");
     }
 
     #[test]

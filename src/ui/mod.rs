@@ -26,12 +26,10 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use visualizer::Visualizer;
 
 const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
-const MAX_HISTORY_TITLES: usize = 12;
-const MAX_SET_LOG: usize = 12;
 
 /// Single source of truth for the shortcut overlay and README parity test.
 pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
@@ -1297,6 +1295,7 @@ impl Studio {
             st.session_started_at = None;
             st.pattern_started_at = None;
             st.set_log.clear();
+            st.recent_titles.clear();
             st.manual_edit_since_last_tool = false;
             st.single_started_at = None;
             st.single_evolve_triggered = false;
@@ -1791,25 +1790,7 @@ impl Studio {
             st.pattern_started_at.map(|t| now.saturating_duration_since(t).as_secs_f64()).unwrap_or(0.0);
         let pat_bars = ((pat_elapsed_f / bar_secs) * 10.0).round() / 10.0;
         let (local_time, time_of_day) = local_clock_info();
-        let set_log_json: Vec<Value> = st
-            .set_log
-            .iter()
-            .rev()
-            .take(6)
-            .rev()
-            .map(|r| {
-                let played_s = r.ended_at.unwrap_or(now).saturating_duration_since(r.started_at).as_secs();
-                let mut item = json!({
-                    "title": r.title,
-                    "bpm": r.bpm,
-                    "playedSeconds": played_s,
-                });
-                if r.ended_at.is_none() {
-                    item["active"] = json!(true);
-                }
-                item
-            })
-            .collect();
+        let set_log_json = serialize_set_log(&st.set_log, now);
 
         let manual_edit = st.manual_edit_since_last_tool;
         if clear_manual_edit {
@@ -2054,7 +2035,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             let title =
                 req.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let transition = TransitionKind::parse(req.get("transition").and_then(Value::as_str));
-            let cycles = req.get("cycles").and_then(Value::as_u64).map(|n| n.clamp(1, 32) as u32);
+            let cycles = parse_optional_positive_u32(&req, "cycles")?;
             let msg = with_studio_on_main(studio_key, move |studio, tx| {
                 studio.agent_play_pattern(code, title, transition, cycles, tx);
             })?;
@@ -2072,8 +2053,8 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                     "Nothing is playing right now — run `algorave play` first before `algorave sleep`.".to_string()
                 );
             }
-            let req_bars = req.get("bars").and_then(Value::as_u64).map(|b| b as u32);
-            let req_secs = req.get("seconds").and_then(Value::as_f64);
+            let req_bars = parse_optional_positive_u32(&req, "bars")?;
+            let req_secs = parse_optional_positive_seconds(&req, "seconds")?;
             let note = req.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
             let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
 
@@ -2157,11 +2138,49 @@ fn record_section_started(st: &mut StudioState, title: &str, code: &str, manual_
     let clean_title = if title.trim().is_empty() { "Untitled" } else { title.trim() };
     let bpm = extract_bpm(code).unwrap_or(120);
     st.set_log.push(PlayedSectionRecord { title: clean_title.to_string(), bpm, started_at: now, ended_at: None });
-    if st.set_log.len() > MAX_SET_LOG {
-        st.set_log.remove(0);
-    }
     st.manual_edit_since_last_tool = manual_edit;
     push_recent_title(&mut st.recent_titles, clean_title);
+}
+
+fn serialize_set_log(set_log: &[PlayedSectionRecord], now: Instant) -> Vec<Value> {
+    set_log
+        .iter()
+        .map(|r| {
+            let played_s = r.ended_at.unwrap_or(now).saturating_duration_since(r.started_at).as_secs();
+            let mut item = json!({
+                "title": r.title,
+                "bpm": r.bpm,
+                "playedSeconds": played_s,
+            });
+            if r.ended_at.is_none() {
+                item["active"] = json!(true);
+            }
+            item
+        })
+        .collect()
+}
+
+fn parse_optional_positive_u32(req: &Value, field: &str) -> Result<Option<u32>, String> {
+    match req.get(field).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .map(Some)
+            .ok_or_else(|| format!("{field} must be a positive integer (>= 1)")),
+    }
+}
+
+fn parse_optional_positive_seconds(req: &Value, field: &str) -> Result<Option<f64>, String> {
+    match req.get(field).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|&n| n.is_finite() && n > 0.0 && Duration::try_from_secs_f64(n).is_ok())
+            .map(Some)
+            .ok_or_else(|| format!("{field} must be a positive finite number")),
+    }
 }
 
 fn count_children(container: &gtk::Box) -> usize {
@@ -2196,7 +2215,77 @@ fn push_recent_title(recent: &mut Vec<String>, title: &str) {
         return;
     }
     recent.push(trimmed.to_string());
-    if recent.len() > MAX_HISTORY_TITLES {
-        recent.remove(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_log_and_recent_titles_retain_full_session_history_without_eviction() {
+        let mut st = StudioState {
+            playback: PlaybackState::Stopped,
+            active_code: String::new(),
+            active_title: String::new(),
+            current_vibe: String::new(),
+            session_started_at: None,
+            pattern_started_at: None,
+            set_log: Vec::new(),
+            manual_edit_since_last_tool: false,
+            single_started_at: None,
+            single_evolve_triggered: false,
+            recent_titles: Vec::new(),
+            agent_history: Vec::new(),
+            agent_running: false,
+            agent_control: None,
+            external_sleep_control: None,
+            control_server: None,
+            model: None,
+            default_agent: None,
+            default_agent_session_id: None,
+            model_error: None,
+            library: Vec::new(),
+            prefs: StudioPrefs::default(),
+            sidebar_tab: SidebarTab::Vibes,
+        };
+
+        for i in 1..=20 {
+            let title = format!("Section {i}");
+            let code = format!("s(\"bd*4\").cpm({}/4)", 120 + i);
+            record_section_started(&mut st, &title, &code, false);
+        }
+
+        // Consecutive duplicate title is still deduplicated without dropping older titles.
+        push_recent_title(&mut st.recent_titles, "Section 20");
+        assert_eq!(st.set_log.len(), 20);
+        assert_eq!(st.recent_titles.len(), 20);
+        assert_eq!(st.recent_titles.first().map(String::as_str), Some("Section 1"));
+        assert_eq!(st.recent_titles.last().map(String::as_str), Some("Section 20"));
+
+        let serialized = serialize_set_log(&st.set_log, Instant::now());
+        assert_eq!(serialized.len(), 20);
+        assert_eq!(serialized[0]["title"], "Section 1");
+        assert_eq!(serialized[0]["bpm"], 121);
+        assert!(serialized[0].get("active").is_none());
+        assert_eq!(serialized[19]["title"], "Section 20");
+        assert_eq!(serialized[19]["bpm"], 140);
+        assert_eq!(serialized[19]["active"], json!(true));
+    }
+
+    #[test]
+    fn control_numeric_parsers_accept_unbounded_positive_values_and_reject_invalid() {
+        assert_eq!(parse_optional_positive_u32(&json!({}), "cycles").unwrap(), None);
+        assert_eq!(parse_optional_positive_u32(&json!({ "cycles": null }), "cycles").unwrap(), None);
+        assert_eq!(parse_optional_positive_u32(&json!({ "cycles": 64 }), "cycles").unwrap(), Some(64));
+        assert_eq!(parse_optional_positive_u32(&json!({ "bars": 128 }), "bars").unwrap(), Some(128));
+        assert!(parse_optional_positive_u32(&json!({ "cycles": 0 }), "cycles").is_err());
+        assert!(parse_optional_positive_u32(&json!({ "cycles": -2 }), "cycles").is_err());
+        assert!(parse_optional_positive_u32(&json!({ "cycles": "8" }), "cycles").is_err());
+
+        assert_eq!(parse_optional_positive_seconds(&json!({}), "seconds").unwrap(), None);
+        assert_eq!(parse_optional_positive_seconds(&json!({ "seconds": 0.5 }), "seconds").unwrap(), Some(0.5));
+        assert_eq!(parse_optional_positive_seconds(&json!({ "seconds": 300.0 }), "seconds").unwrap(), Some(300.0));
+        assert!(parse_optional_positive_seconds(&json!({ "seconds": 0.0 }), "seconds").is_err());
+        assert!(parse_optional_positive_seconds(&json!({ "seconds": -1.0 }), "seconds").is_err());
     }
 }

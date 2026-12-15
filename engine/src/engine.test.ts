@@ -10,7 +10,8 @@ import {
   type SafeStrudelScope,
 } from "./safe-strudel";
 import { auditHapSounds, closestSoundNames, type AuditableHap } from "./validation";
-import { buildTransitionCode } from "./transitions";
+import { buildTransitionCode, resolveTransitionCycles } from "./transitions";
+import { loadPinnedSamples } from "./pinned-samples";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -189,6 +190,85 @@ describe("algorave expanded vocabulary & safety", () => {
     for (const [label, code] of snippets) {
       const pat = evaluatePattern(code);
       expect(pat.queryArc(0, 4).length, label).toBeGreaterThan(0);
+    }
+  });
+
+  it("evaluates high-frequency mini-notation filters while still bounding event explosions", () => {
+    const validFrequencyMini: readonly [string, string][] = [
+      ["lpf mini up to 12 kHz", 'note("c2 eb2").s("sawtooth").lpf("<800 2400 6000 12000>")'],
+      ["hpf mini 5-8 kHz", 's("hh*8").hpf("5000 8000")'],
+      ["roomlp mini 6 kHz", 's("cp").room(.5).roomlp("6000")'],
+    ];
+    for (const [label, code] of validFrequencyMini) {
+      const pat = evaluatePattern(code);
+      expect(pat.queryArc(0, 4).length, label).toBeGreaterThan(0);
+    }
+
+    expect(() => evaluateSafeStrudelExpression('s("bd*600")', safeScope)).toThrow("cumulative event multiplier");
+    expect(() => evaluateSafeStrudelExpression('s("bd!600")', safeScope)).toThrow("cumulative event multiplier");
+    expect(() => evaluateSafeStrudelExpression('n("0 .. 600").s("piano")', safeScope)).toThrow("cumulative event multiplier");
+    expect(() => evaluateSafeStrudelExpression('s("bd(3,600)")', safeScope)).toThrow("cumulative event multiplier");
+    expect(() => evaluateSafeStrudelExpression('note("c2").s("sawtooth").lpf("1000001")', safeScope)).toThrow(
+      "may not exceed 1000000",
+    );
+  });
+
+  it("supports transition durations beyond 32 cycles and rejects invalid cycle counts", () => {
+    expect(resolveTransitionCycles("blend")).toBe(8);
+    expect(resolveTransitionCycles("handoff")).toBe(6);
+    expect(resolveTransitionCycles("blend", 64)).toBe(64);
+    expect(resolveTransitionCycles("handoff", 128)).toBe(128);
+    expect(() => resolveTransitionCycles("blend", 0)).toThrow();
+    expect(() => resolveTransitionCycles("blend", -4)).toThrow();
+    expect(() => resolveTransitionCycles("blend", Number.NaN)).toThrow();
+    expect(() => resolveTransitionCycles("blend", Number.POSITIVE_INFINITY)).toThrow();
+
+    const longBlend = evaluatePattern(buildTransitionCode('s("bd*4")', 's("hh*8")', 8, 64, "blend"));
+    expect(longBlend.queryArc(8, 12).length).toBeGreaterThan(0);
+  });
+
+  it("loads embedded sample manifests larger than 512 KB", async () => {
+    const bigDirt: Record<string, string> = {};
+    for (let i = 0; i < 15_000; i++) {
+      bigDirt[`snd_${i}`] = `snd_${i}/sample_${String(i).padStart(5, "0")}.wav`;
+    }
+    const bigDirtJson = JSON.stringify(bigDirt);
+    expect(bigDirtJson.length).toBeGreaterThan(512_000);
+
+    const responses: Record<string, string> = {
+      "algorave://app/samples/manifests/dirt.json": bigDirtJson,
+      "algorave://app/samples/manifests/machines.json": JSON.stringify({ RolandTR909_bd: "tr909/bd.wav" }),
+      "algorave://app/samples/manifests/piano.json": JSON.stringify({ piano: { c3: "c3.wav" } }),
+      "algorave://app/samples/manifests/aliases.json": JSON.stringify({ RolandTR909: "909" }),
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const body = responses[url];
+      if (!body) return new Response("not found", { status: 404 });
+      return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+
+    try {
+      const loadedUrls: string[] = [];
+      let aliasCount = 0;
+      const ok = await loadPinnedSamples(
+        {
+          async samples(_source, baseUrl) {
+            loadedUrls.push(baseUrl);
+          },
+          async aliasBank(aliases) {
+            aliasCount = Object.keys(aliases).length;
+          },
+        },
+        "algorave://app",
+      );
+      expect(ok).toBe(true);
+      expect(loadedUrls).toHaveLength(3);
+      expect(aliasCount).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 

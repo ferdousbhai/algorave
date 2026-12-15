@@ -23,6 +23,20 @@ const DISABLED_VALUES: &[&str] = &["none", "off", "false", "0", "disabled"];
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const HOLD_RELEASE_WAIT: Duration = Duration::from_secs(2);
+// Defensive memory bounds for local/proxy OpenAI JSON replies (matching MAX_SAMPLE_BYTES in samples.rs).
+pub const MAX_MODELS_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_CHAT_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Reads a UTF-8 HTTP response body up to `max_bytes`, failing visibly on overflow
+/// instead of silently truncating JSON mid-stream.
+pub fn read_bounded_utf8(mut reader: impl Read, max_bytes: u64, label: &str) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{label} exceeded {max_bytes}-byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|e| format!("{label} is not valid UTF-8: {e}"))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelSource {
@@ -357,8 +371,7 @@ fn probe_openai_server(
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
     let mut resp = req.call().map_err(|e| e.to_string())?;
-    let mut body = String::new();
-    resp.body_mut().as_reader().take(1_048_576).read_to_string(&mut body).map_err(|e| e.to_string())?;
+    let body = read_bounded_utf8(resp.body_mut().as_reader(), MAX_MODELS_RESPONSE_BYTES, "/models response")?;
 
     let payload: Value = serde_json::from_str(&body).map_err(|_| "invalid /models JSON".to_string())?;
     let items = payload
@@ -598,6 +611,44 @@ mod tests {
         assert_eq!(ok.model_id, "inkling-2-mini");
         assert!(ok.is_inkling());
         assert_eq!(ok.context, 32768);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn read_bounded_utf8_reports_overflow_visibly_instead_of_truncating() {
+        assert_eq!(read_bounded_utf8("hello".as_bytes(), 5, "test body").unwrap(), "hello");
+        // Overflow even when max_bytes falls inside a multi-byte UTF-8 character.
+        let err = read_bounded_utf8("aé".as_bytes(), 2, "test body").unwrap_err();
+        assert!(err.contains("exceeded 2-byte limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn probes_large_models_catalog_above_one_mib() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let mut models = Vec::with_capacity(6_000);
+            for idx in 0..6_000 {
+                models.push(json!({
+                    "id": format!("router/model-{idx:05}-with-long-metadata-entry"),
+                    "architecture": { "output_modalities": ["text"] },
+                    "description": "x".repeat(160),
+                    "meta": { "n_ctx": 32768 }
+                }));
+            }
+            let body = json!({ "data": models }).to_string();
+            assert!(body.len() > 1_048_576, "test payload should exceed old 1 MiB cap");
+            let resp = tiny_http::Response::from_string(body)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+            let _ = req.respond(resp);
+        });
+
+        let dir = TempDir::new().unwrap();
+        let url = format!("http://{addr}");
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string()).with_explicit_url(&url);
+        let found = loc.discover().unwrap();
+        assert_eq!(found.model_id, "router/model-00000-with-long-metadata-entry");
         handle.join().unwrap();
     }
 }

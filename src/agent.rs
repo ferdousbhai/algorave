@@ -3,7 +3,7 @@
 //! musical hold), Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline
 //! `<think>` splitting, sliding-window context trimming, and deterministic tool_call replay.
 
-use crate::model::{DiscoveredModel, ModelLocator, http_agent};
+use crate::model::{DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, http_agent, read_bounded_utf8};
 use crate::skills::SYSTEM_PROMPT;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -15,8 +15,6 @@ use std::time::{Duration, Instant};
 const MAX_ROUNDS_WITHOUT_SLEEP: usize = 10;
 const ROUND_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_ERROR_BODY: usize = 16 * 1024;
-pub const MIN_SLEEP_SECS: f64 = 4.0;
-pub const MAX_SLEEP_SECS: f64 = 180.0;
 pub const DEFAULT_SLEEP_BARS: u32 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,10 +114,14 @@ impl SessionControl {
             }
         }
 
-        let clamped = logical_secs.clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
-        let scaled = (clamped * self.sleep_scale).max(0.02);
+        if !logical_secs.is_finite() || logical_secs <= 0.0 {
+            return (0.0, WakeReason::Elapsed);
+        }
+
+        let target_secs = logical_secs;
+        let scaled = target_secs * self.sleep_scale;
         let start = Instant::now();
-        let deadline = start + Duration::from_secs_f64(scaled);
+        let deadline = Duration::try_from_secs_f64(scaled).ok().and_then(|d| start.checked_add(d));
 
         self.sleeping.store(true, Ordering::Relaxed);
         let _guard = SleepFlag(&self.sleeping);
@@ -129,25 +131,34 @@ impl SessionControl {
 
         loop {
             if self.abort.load(Ordering::Relaxed) {
-                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(target_secs);
                 return (elapsed, WakeReason::Stopped);
             }
             if let Some(msg) = guard.steer_message.take() {
-                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(target_secs);
                 return (elapsed, WakeReason::UserSteer(msg));
             }
             if let Some(reason) = guard.wake_reason.take() {
-                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(clamped);
+                let elapsed = (start.elapsed().as_secs_f64() / self.sleep_scale).min(target_secs);
                 return (elapsed, reason);
             }
 
             let now = Instant::now();
-            if now >= deadline {
-                return (clamped, WakeReason::Elapsed);
-            }
-
-            let rem_real = deadline.saturating_duration_since(now);
-            let rem_logical = (rem_real.as_secs_f64() / self.sleep_scale).ceil() as u64;
+            let (rem_logical, step) = if let Some(deadline) = deadline {
+                if now >= deadline {
+                    return (target_secs, WakeReason::Elapsed);
+                }
+                let rem_real = deadline.saturating_duration_since(now);
+                let rem_logical = (rem_real.as_secs_f64() / self.sleep_scale).ceil() as u64;
+                (rem_logical, rem_real.min(Duration::from_millis(250)))
+            } else {
+                let elapsed = start.elapsed().as_secs_f64() / self.sleep_scale;
+                let rem = (target_secs - elapsed).max(0.0);
+                if rem == 0.0 {
+                    return (target_secs, WakeReason::Elapsed);
+                }
+                (rem.ceil() as u64, Duration::from_millis(250))
+            };
             if last_tick_rem != Some(rem_logical) {
                 last_tick_rem = Some(rem_logical);
                 drop(guard);
@@ -156,7 +167,6 @@ impl SessionControl {
                 continue;
             }
 
-            let step = rem_real.min(Duration::from_millis(250));
             let (g, _) = self.cvar.wait_timeout(guard, step).unwrap_or_else(|e| e.into_inner());
             guard = g;
         }
@@ -184,27 +194,24 @@ pub fn local_clock_info() -> (String, &'static str) {
 
 /// Computes requested wait duration (in seconds) and optional bar count from tool/CLI args and live state.
 pub fn resolve_sleep_duration(bars: Option<u32>, seconds: Option<f64>, state: &Value) -> (f64, Option<u32>) {
-    let bpm = state.get("bpm").and_then(Value::as_f64).filter(|b| *b >= 40.0 && *b <= 260.0).unwrap_or(120.0);
+    let bpm = state.get("bpm").and_then(Value::as_f64).filter(|b| b.is_finite() && *b > 0.0).unwrap_or(120.0);
     let beats_per_bar = state
         .get("clock")
         .and_then(|c| c.get("beatsPerBar"))
         .and_then(Value::as_f64)
-        .filter(|b| *b >= 2.0 && *b <= 8.0)
+        .filter(|b| b.is_finite() && *b > 0.0)
         .unwrap_or(4.0);
     let bar_secs = (60.0 / bpm) * beats_per_bar;
 
-    if let Some(raw_bars) = bars {
-        let clamped_bars = raw_bars.clamp(2, 64);
-        let secs = (clamped_bars as f64 * bar_secs).clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
-        return (secs, Some(clamped_bars));
+    if let Some(raw_bars) = bars.filter(|&b| b >= 1) {
+        return (raw_bars as f64 * bar_secs, Some(raw_bars));
     }
-    if let Some(raw_secs) = seconds.filter(|s| s.is_finite()) {
-        let secs = raw_secs.clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
-        let est_bars = ((secs / bar_secs).round() as u32).max(1);
-        return (secs, Some(est_bars));
+    if let Some(raw_secs) = seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        let est_bars_f = (raw_secs / bar_secs).round();
+        let est_bars = (est_bars_f <= f64::from(u32::MAX)).then(|| (est_bars_f as u32).max(1));
+        return (raw_secs, est_bars);
     }
-    let secs = (DEFAULT_SLEEP_BARS as f64 * bar_secs).clamp(MIN_SLEEP_SECS, MAX_SLEEP_SECS);
-    (secs, Some(DEFAULT_SLEEP_BARS))
+    (DEFAULT_SLEEP_BARS as f64 * bar_secs, Some(DEFAULT_SLEEP_BARS))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,11 +295,11 @@ pub fn dj_tools() -> Value {
                         },
                         "cycles": {
                             "type": "integer",
-                            "description": "Optional crossfade length in cycles (1-32)."
+                            "description": "Optional crossfade length in cycles (>= 1)."
                         },
                         "hold_bars": {
                             "type": "integer",
-                            "description": "Musical bars to hold before waking for the next evolution (4-64, e.g. 16 or 24; 0 returns immediately). Defaults to 16 when autoEvolve is true, 0 when false."
+                            "description": "Musical bars to hold before waking for the next evolution (e.g. 16 or 24; 0 returns immediately). Defaults to 16 when autoEvolve is true, 0 when false."
                         },
                         "note": {
                             "type": "string",
@@ -508,6 +515,13 @@ enum PlayOutcome {
     Aborted,
 }
 
+impl PlayOutcome {
+    fn error(msg: impl Into<String>) -> Self {
+        let msg = msg.into();
+        Self::Completed { ok: false, summary: short_line(&msg), output: msg, slept: false, stop_session: false }
+    }
+}
+
 fn execute_play_tool(
     args: &Value,
     executor: &dyn ToolExecutor,
@@ -517,23 +531,36 @@ fn execute_play_tool(
     let code = args.get("code").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let title = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let transition = TransitionKind::parse(args.get("transition").and_then(Value::as_str));
-    let cycles = args.get("cycles").and_then(Value::as_u64).map(|n| n.clamp(1, 32) as u32);
-    let explicit_hold_bars = args.get("hold_bars").or_else(|| args.get("bars")).and_then(Value::as_u64);
-    let explicit_hold_secs = args.get("seconds").and_then(Value::as_f64).filter(|s| s.is_finite());
+    let cycles = match args.get("cycles").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|&n| n >= 1) {
+            Some(c) => Some(c),
+            None => return PlayOutcome::error("cycles must be a positive integer (>= 1)."),
+        },
+    };
+    let explicit_hold_bars = match args.get("hold_bars").or_else(|| args.get("bars")).filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(b) => Some(b),
+            None => return PlayOutcome::error("hold_bars must be a non-negative integer."),
+        },
+    };
+    let explicit_hold_secs = match args.get("seconds").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v
+            .as_f64()
+            .filter(|&s| s.is_finite() && s >= 0.0 && (s == 0.0 || Duration::try_from_secs_f64(s).is_ok()))
+        {
+            Some(s) => Some(s),
+            None => return PlayOutcome::error("seconds must be a non-negative finite number."),
+        },
+    };
     let note = args.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
 
     let played_msg = if let Some(src) = code {
         match executor.play_pattern(src, title, transition, cycles) {
             Ok(msg) => Some(msg),
-            Err(err) => {
-                return PlayOutcome::Completed {
-                    ok: false,
-                    output: err.clone(),
-                    summary: short_line(&err),
-                    slept: false,
-                    stop_session: false,
-                };
-            }
+            Err(err) => return PlayOutcome::error(err),
         }
     } else {
         None
@@ -551,39 +578,21 @@ fn execute_play_tool(
                     stop_session: false,
                 };
             }
-            return PlayOutcome::Completed {
-                ok: false,
-                output: err.clone(),
-                summary: short_line(&err),
-                slept: false,
-                stop_session: false,
-            };
+            return PlayOutcome::error(err);
         }
     };
 
     // Hold-only call (no `code`) requires active playback and a positive hold duration.
     if played_msg.is_none() {
         if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
-            let msg =
-                "Nothing is playing right now — pass a Strudel expression in `code` to start playback.".to_string();
-            return PlayOutcome::Completed {
-                ok: false,
-                output: msg.clone(),
-                summary: msg,
-                slept: false,
-                stop_session: false,
-            };
+            return PlayOutcome::error(
+                "Nothing is playing right now — pass a Strudel expression in `code` to start playback.",
+            );
         }
         if explicit_hold_bars == Some(0) || explicit_hold_secs.is_some_and(|s| s <= 0.0) {
-            let msg = "Pass `code` to play a pattern, or a positive `hold_bars` to keep the active groove riding."
-                .to_string();
-            return PlayOutcome::Completed {
-                ok: false,
-                output: msg.clone(),
-                summary: msg,
-                slept: false,
-                stop_session: false,
-            };
+            return PlayOutcome::error(
+                "Pass `code` to play a pattern, or a positive `hold_bars` to keep the active groove riding.",
+            );
         }
     }
 
@@ -610,7 +619,7 @@ fn execute_play_tool(
         };
     }
 
-    let req_bars = explicit_hold_bars.filter(|&b| b > 0).map(|b| b as u32);
+    let req_bars = explicit_hold_bars.filter(|&b| b > 0);
     let req_secs = explicit_hold_secs.filter(|&s| s > 0.0);
     let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
 
@@ -825,12 +834,8 @@ fn stream_round(
     let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
 
     if !ctype.contains("text/event-stream") {
-        let mut raw = String::new();
-        resp.body_mut()
-            .as_reader()
-            .take(4 * 1024 * 1024)
-            .read_to_string(&mut raw)
-            .map_err(|e| RoundErr::Other(e.to_string()))?;
+        let raw = read_bounded_utf8(resp.body_mut().as_reader(), MAX_CHAT_RESPONSE_BYTES, "chat completion response")
+            .map_err(RoundErr::Other)?;
         return parse_plain_json_reply(&raw, on_event);
     }
 
@@ -1012,25 +1017,64 @@ fn history_char_budget(context_tokens: u64) -> usize {
     ctx.saturating_sub(system_tokens + reply_reserve).max(2_048).saturating_mul(3)
 }
 
-/// Compacts long live DJ sessions so KV context stays lean across dozens of transitions:
-/// 1. Replaces older oversized `play` wake payloads with compact stubs.
-/// 2. Drops oldest complete assistant/tool exchanges when total serialized size exceeds `budget`,
-///    always keeping the initial user vibe and the newest exchanges intact.
+const COMPACTED_TOOL_PREFIX: &str = "[Compacted earlier tool output:";
+
+fn summarize_tool_output(content: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(content) {
+        let mut parts = Vec::new();
+        if let Some(played) = map.get("played").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("played: {played}"));
+        } else if map.get("held").and_then(Value::as_bool) == Some(true) {
+            parts.push("held: true".to_string());
+        }
+        if let Some(bars) = map.get("bars").and_then(Value::as_u64) {
+            parts.push(format!("bars: {bars}"));
+        }
+        if let Some(woken) = map.get("wokenBy").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("wokenBy: {woken}"));
+        }
+        if let Some(user_msg) = map.get("userMessage").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            parts.push(format!("userMessage: {user_msg}"));
+        }
+        if !parts.is_empty() {
+            return format!("{COMPACTED_TOOL_PREFIX} {}]", parts.join(" | "));
+        }
+    }
+    let summary =
+        content.lines().map(str::trim).find(|l| !l.is_empty() && *l != "{" && *l != "}").unwrap_or("prior tool output");
+    format!("{COMPACTED_TOOL_PREFIX} {}]", short_line(summary))
+}
+
+/// Compacts long live DJ sessions only when total serialized history exceeds the model's context `budget`:
+/// 1. Summarizes older `play` wake payloads oldest-first (preserving `played`/`held`, `bars`, `wokenBy`,
+///    and `userMessage`) while keeping the latest turn intact.
+/// 2. If still over `budget`, drops oldest complete assistant/tool exchanges, always keeping the
+///    initial user vibe and the newest exchanges intact.
 fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
-    if history.len() > 6 {
-        let cutoff = history.len() - 6;
-        for msg in &mut history[..cutoff] {
-            if msg["role"] == "tool"
-                && let Some(content) = msg["content"].as_str()
-                && content.len() > 1200
+    let total_chars = |msgs: &[Value]| -> usize { msgs.iter().map(|m| m.to_string().len()).sum() };
+    if total_chars(history) <= budget {
+        return;
+    }
+
+    let preserve_tail = 2;
+    if history.len() > preserve_tail {
+        let cutoff = history.len() - preserve_tail;
+        for idx in 0..cutoff {
+            if history[idx]["role"] == "tool"
+                && let Some(content) = history[idx]["content"].as_str()
+                && !content.starts_with(COMPACTED_TOOL_PREFIX)
             {
-                let first_line = content.lines().next().unwrap_or("prior tool output").trim();
-                msg["content"] = json!(format!("[Compacted earlier tool output: {first_line}]"));
+                let compact = summarize_tool_output(content);
+                if compact.len() < content.len() {
+                    history[idx]["content"] = json!(compact);
+                    if total_chars(history) <= budget {
+                        return;
+                    }
+                }
             }
         }
     }
 
-    let total_chars = |msgs: &[Value]| -> usize { msgs.iter().map(|m| m.to_string().len()).sum() };
     while history.len() > 4 && total_chars(history) > budget {
         if let Some(next_user) = history.iter().skip(1).position(|m| m["role"] == "user") {
             history.drain(..next_user + 1);
@@ -1105,6 +1149,7 @@ mod tests {
         manual_edit: AtomicBool,
         active_code: Mutex<String>,
         played: Mutex<Vec<String>>,
+        played_cycles: Mutex<Vec<Option<u32>>>,
     }
 
     impl FakeStudio {
@@ -1116,6 +1161,7 @@ mod tests {
                 manual_edit: AtomicBool::new(false),
                 active_code: Mutex::new(String::new()),
                 played: Mutex::new(Vec::new()),
+                played_cycles: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1143,7 +1189,7 @@ mod tests {
             code: &str,
             title: Option<&str>,
             _transition: TransitionKind,
-            _cycles: Option<u32>,
+            cycles: Option<u32>,
         ) -> Result<String, String> {
             if self.reject_first_play.swap(false, Ordering::SeqCst) {
                 return Err("Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?)".to_string());
@@ -1151,6 +1197,7 @@ mod tests {
             self.playing.store(true, Ordering::Relaxed);
             *self.active_code.lock().unwrap() = code.to_string();
             self.played.lock().unwrap().push(code.to_string());
+            self.played_cycles.lock().unwrap().push(cycles);
             Ok(format!("Playing \"{}\".", title.unwrap_or("Untitled")))
         }
     }
@@ -1356,10 +1403,18 @@ mod tests {
 
     #[test]
     fn compact_session_history_shrinks_old_outputs_and_preserves_initial_prompt() {
+        let pretty_wake = serde_json::to_string_pretty(&json!({
+            "played": "Playing \"Opening\".",
+            "bars": 16,
+            "wokenBy": "user_steer",
+            "userMessage": "bring in acid 303 bass",
+            "state": { "activeCode": "x".repeat(4000) }
+        }))
+        .unwrap();
         let mut history = vec![
             json!({ "role": "user", "content": "Dark warehouse techno" }),
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
-            json!({ "role": "tool", "tool_call_id": "c1", "content": format!("{{\"played\":\"1\",\"state\":\"{}\"}}", "x".repeat(4000)) }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": pretty_wake.clone() }),
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c2", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
             json!({ "role": "tool", "tool_call_id": "c2", "content": "Playing 2" }),
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c3", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
@@ -1367,10 +1422,87 @@ mod tests {
             json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c4", "type": "function", "function": { "name": "play", "arguments": "{}" } }] }),
             json!({ "role": "tool", "tool_call_id": "c4", "content": "Playing 4" }),
         ];
+
+        // When total history already fits the context budget, nothing is compacted.
+        let mut within_budget = history.clone();
+        compact_session_history(&mut within_budget, 50_000);
+        assert_eq!(within_budget[2]["content"], pretty_wake);
+
+        // When total history exceeds budget, older pretty-printed JSON payloads are summarized
+        // with structured fields rather than losing userMessage to "{".
         compact_session_history(&mut history, 1200);
         assert_eq!(history[0]["content"], "Dark warehouse techno");
         let serialized_len: usize = history.iter().map(|m| m.to_string().len()).sum();
         assert!(serialized_len <= 1200, "compacted history should fit budget (got {serialized_len})");
+        let c1_content = history[2]["content"].as_str().unwrap();
+        assert!(c1_content.contains("Playing \"Opening\"."), "missing played summary: {c1_content}");
+        assert!(c1_content.contains("user_steer"), "missing wokenBy summary: {c1_content}");
+        assert!(c1_content.contains("bring in acid 303 bass"), "missing userMessage: {c1_content}");
+    }
+
+    #[test]
+    fn resolve_sleep_duration_honors_unclamped_bars_seconds_tempos_and_meters() {
+        // 64 bars at 76 BPM ambient preset = 202.105s (no longer clipped to 180s).
+        let ambient = json!({ "bpm": 76, "clock": { "beatsPerBar": 4 } });
+        let (secs, bars) = resolve_sleep_duration(Some(64), None, &ambient);
+        assert_eq!(bars, Some(64));
+        assert!((secs - (64.0 * 60.0 / 76.0 * 4.0)).abs() < 1e-6);
+
+        // 2 bars at 168 BPM jungle = 2.857s (no longer stretched to 4s).
+        let jungle = json!({ "bpm": 168, "clock": { "beatsPerBar": 4 } });
+        let (secs, bars) = resolve_sleep_duration(Some(2), None, &jungle);
+        assert_eq!(bars, Some(2));
+        assert!((secs - (2.0 * 60.0 / 168.0 * 4.0)).abs() < 1e-6);
+
+        // 128 bars and 300s holds are not capped at 64 bars / 180s.
+        let techno = json!({ "bpm": 120, "clock": { "beatsPerBar": 4 } });
+        assert_eq!(resolve_sleep_duration(Some(128), None, &techno), (256.0, Some(128)));
+        assert_eq!(resolve_sleep_duration(None, Some(300.0), &techno), (300.0, Some(150)));
+
+        // Slow drone (<40 BPM), fast breakcore (>260 BPM), and compound meters (9/8, 12/8).
+        let drone = json!({ "bpm": 30, "clock": { "beatsPerBar": 4 } });
+        assert_eq!(resolve_sleep_duration(Some(16), None, &drone), (128.0, Some(16)));
+        let breakcore = json!({ "bpm": 300, "clock": { "beatsPerBar": 4 } });
+        assert!((resolve_sleep_duration(Some(16), None, &breakcore).0 - 12.8).abs() < 1e-6);
+        let nine_eight = json!({ "bpm": 120, "clock": { "beatsPerBar": 9 } });
+        assert_eq!(resolve_sleep_duration(Some(4), None, &nine_eight), (18.0, Some(4)));
+        let twelve_eight = json!({ "bpm": 120, "clock": { "beatsPerBar": 12 } });
+        assert_eq!(resolve_sleep_duration(Some(4), None, &twelve_eight), (24.0, Some(4)));
+    }
+
+    #[test]
+    fn wait_for_respects_short_and_long_durations_without_clamping() {
+        let control = SessionControl::with_sleep_scale(0.0005);
+        let (short_secs, short_reason) = control.wait_for(1.0, |_| {});
+        assert_eq!(short_reason, WakeReason::Elapsed);
+        assert!((short_secs - 1.0).abs() < 1e-6);
+
+        let (long_secs, long_reason) = control.wait_for(250.0, |_| {});
+        assert_eq!(long_reason, WakeReason::Elapsed);
+        assert!((long_secs - 250.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn execute_play_tool_passes_large_cycles_and_rejects_invalid_cycles() {
+        let studio = FakeStudio::new(false, false);
+        let control = SessionControl::with_sleep_scale(0.005);
+
+        let out = execute_play_tool(
+            &json!({ "code": "s(\"bd*4\").cpm(120/4)", "transition": "blend", "cycles": 64 }),
+            &studio,
+            &control,
+            &mut |_| {},
+        );
+        assert!(matches!(out, PlayOutcome::Completed { ok: true, .. }));
+        assert_eq!(studio.played_cycles.lock().unwrap().as_slice(), &[Some(64)]);
+
+        let bad = execute_play_tool(
+            &json!({ "code": "s(\"bd*4\").cpm(120/4)", "cycles": 0 }),
+            &studio,
+            &control,
+            &mut |_| {},
+        );
+        assert!(matches!(bad, PlayOutcome::Completed { ok: false, .. }));
     }
 
     #[test]

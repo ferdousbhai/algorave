@@ -11,8 +11,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
-const SLEEP_TIMEOUT: Duration = Duration::from_secs(210);
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+// Strudel's scheduler clock stays at 0.5 cps (2 s/cycle); .cpm() scales pattern rate instead.
+const SCHEDULER_SECS_PER_CYCLE: u64 = 2;
+// Mirrors engine/src/transitions.ts defaults (DEFAULT_TRANSITION_CYCLES / HANDOFF_TRANSITION_CYCLES).
+const DEFAULT_BLEND_CYCLES: u64 = 8;
+const DEFAULT_HANDOFF_CYCLES: u64 = 6;
+// Upper bound on lead cycles before startCycle = ceil(currentCycle + 0.25) plus scheduling jitter.
+const TRANSITION_LEAD_CYCLES: u64 = 2;
+// Mirrors engine/src/main.ts waitForCycle() safety margin (expectedMs * 2 + 8_000).
+const ENGINE_DEADLINE_MARGIN_SECS: u64 = 8;
+
+/// Computes the control socket read timeout for a `play` request.
+/// Blocking crossfades (`blend` / `handoff`) scale with the requested cycle count to match
+/// the engine's `waitForCycle()` deadline plus `DEFAULT_TIMEOUT` for validation and init overhead.
+pub fn play_timeout(transition: &str, cycles: Option<u32>) -> Duration {
+    if transition == "cut" {
+        return DEFAULT_TIMEOUT;
+    }
+    let effective_cycles = match cycles {
+        Some(c) => u64::from(c),
+        None if transition == "handoff" => DEFAULT_HANDOFF_CYCLES,
+        None => DEFAULT_BLEND_CYCLES,
+    };
+    let expected_secs =
+        effective_cycles.saturating_add(TRANSITION_LEAD_CYCLES).saturating_mul(SCHEDULER_SECS_PER_CYCLE);
+    let engine_deadline_secs =
+        expected_secs.saturating_mul(2).saturating_add(ENGINE_DEADLINE_MARGIN_SECS).max(DEFAULT_TIMEOUT.as_secs());
+    Duration::from_secs(engine_deadline_secs.saturating_add(DEFAULT_TIMEOUT.as_secs()))
+}
 
 /// Returns the private control socket path (`ALGORAVE_SOCKET`, else `$XDG_RUNTIME_DIR/algorave/control.sock`).
 pub fn socket_path() -> PathBuf {
@@ -34,12 +61,13 @@ pub fn is_running(path: &Path) -> bool {
 }
 
 /// Sends one JSON command to the running Algorave studio window and reads the JSON response.
-pub fn send_request(path: &Path, request: &Value, is_sleep: bool) -> Result<Value, String> {
+/// Pass `None` for `read_timeout` on interruptible waits (`sleep`) whose lifetime is governed
+/// by the studio (EOF is still returned immediately if the studio exits).
+pub fn send_request(path: &Path, request: &Value, read_timeout: Option<Duration>) -> Result<Value, String> {
     let mut stream = UnixStream::connect(path).map_err(|_| {
         "studio window is not running (launch it with `algorave` or `nohup algorave >/dev/null 2>&1 &`)".to_string()
     })?;
-    let timeout = if is_sleep { SLEEP_TIMEOUT } else { DEFAULT_TIMEOUT };
-    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut line = serde_json::to_string(request).map_err(|e| format!("failed to encode request: {e}"))?;
@@ -165,11 +193,34 @@ mod tests {
             )
             .unwrap();
             assert!(is_running(&sock));
-            let ok = send_request(&sock, &json!({ "cmd": "ping" }), false).unwrap();
+            let ok = send_request(&sock, &json!({ "cmd": "ping" }), Some(DEFAULT_TIMEOUT)).unwrap();
             assert_eq!(ok["pong"], json!(true));
-            let err = send_request(&sock, &json!({ "cmd": "nope" }), false).unwrap_err();
+            let sleep_ok = send_request(&sock, &json!({ "cmd": "ping" }), None).unwrap();
+            assert_eq!(sleep_ok["pong"], json!(true));
+            let err = send_request(&sock, &json!({ "cmd": "nope" }), Some(DEFAULT_TIMEOUT)).unwrap_err();
             assert!(err.contains("unknown cmd"));
         }
         assert!(!sock.exists(), "socket should be removed when ControlServer drops");
+    }
+
+    #[test]
+    fn play_timeout_scales_with_crossfade_cycles_and_keeps_cut_fast() {
+        assert_eq!(play_timeout("cut", None), DEFAULT_TIMEOUT);
+        assert_eq!(play_timeout("cut", Some(64)), DEFAULT_TIMEOUT);
+
+        let default_blend = play_timeout("blend", None);
+        let default_handoff = play_timeout("handoff", None);
+        assert!(default_blend > DEFAULT_TIMEOUT);
+        assert!(default_handoff > DEFAULT_TIMEOUT);
+        assert!(default_blend > default_handoff);
+
+        // 16 cycles at 2 s/cycle takes ~34s; 64 cycles takes ~130s.
+        let t16 = play_timeout("blend", Some(16));
+        let t32 = play_timeout("blend", Some(32));
+        let t64 = play_timeout("blend", Some(64));
+        assert!(t16 >= Duration::from_secs(72));
+        assert!(t32 > t16);
+        assert!(t64 > t32);
+        assert!(t64 >= Duration::from_secs(260));
     }
 }

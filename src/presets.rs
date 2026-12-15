@@ -81,7 +81,7 @@ pub fn format_presets_for_agent() -> String {
     out
 }
 
-/// Extract estimated BPM from a Strudel expression's `.cpm(bpm/4)` or `.cpm(n)` tail.
+/// Extract estimated BPM from a Strudel expression's `.cpm(bpm/beats)` or `.cpm(n)` tail.
 pub fn extract_bpm(code: &str) -> Option<u16> {
     let idx = code.rfind(".cpm(")?;
     let rest = &code[idx + 5..];
@@ -90,19 +90,25 @@ pub fn extract_bpm(code: &str) -> Option<u16> {
     if let Some((num, den)) = expr.split_once('/') {
         let n: f64 = num.trim().parse().ok()?;
         let d: f64 = den.trim().parse().ok()?;
-        if n.is_finite() && d.is_finite() && d > 0.0 && n > 20.0 && n < 300.0 {
-            return Some(n.round() as u16);
+        if n.is_finite() && d.is_finite() && n > 0.0 && d > 0.0 {
+            let rounded = n.round();
+            if rounded >= 1.0 && rounded <= f64::from(u16::MAX) {
+                return Some(rounded as u16);
+            }
         }
         return None;
     }
     let cpm: f64 = expr.parse().ok()?;
-    if cpm.is_finite() && cpm > 5.0 && cpm < 100.0 {
-        return Some((cpm * 4.0).round() as u16);
+    if cpm.is_finite() && cpm > 0.0 {
+        let rounded = (cpm * 4.0).round();
+        if rounded >= 1.0 && rounded <= f64::from(u16::MAX) {
+            return Some(rounded as u16);
+        }
     }
     None
 }
 
-/// Extract beats per bar (e.g. `3` for `.cpm(108/3)` waltz, `4` otherwise).
+/// Extract beats per bar from `.cpm(bpm/beats)` (e.g. `3` for 3/4, `9` for 9/8, `12` for 12/8; `4` otherwise).
 pub fn extract_beats_per_bar(code: &str) -> u8 {
     let Some(idx) = code.rfind(".cpm(") else { return 4 };
     let rest = &code[idx + 5..];
@@ -111,9 +117,12 @@ pub fn extract_beats_per_bar(code: &str) -> u8 {
     if let Some((_, den)) = expr.split_once('/')
         && let Ok(d) = den.trim().parse::<f64>()
         && d.is_finite()
-        && (2.0..=8.0).contains(&d)
+        && d >= 1.0
     {
-        return d.round() as u8;
+        let rounded = d.round();
+        if rounded <= f64::from(u8::MAX) {
+            return rounded as u8;
+        }
     }
     4
 }
@@ -237,9 +246,17 @@ mod tests {
         assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(132/4)"), Some(132));
         assert_eq!(extract_bpm("stack(s(\"piano\")).cpm(108/3)"), Some(108));
         assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(30)"), Some(120));
+        assert_eq!(extract_bpm("stack(s(\"pad\")).cpm(24/4)"), Some(24));
+        assert_eq!(extract_bpm("stack(s(\"breaks165\")).cpm(320/4)"), Some(320));
+        assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(80)"), Some(320));
+        assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(0/4)"), None);
+        assert_eq!(extract_bpm("stack(s(\"bd\")).cpm(-12/4)"), None);
         assert_eq!(extract_bpm("s(\"bd*4\")"), None);
         assert_eq!(extract_beats_per_bar("stack(s(\"piano\")).cpm(108/3)"), 3);
         assert_eq!(extract_beats_per_bar("stack(s(\"bd\")).cpm(132/4)"), 4);
+        assert_eq!(extract_beats_per_bar("stack(s(\"bd\")).cpm(120/9)"), 9);
+        assert_eq!(extract_beats_per_bar("stack(s(\"bd\")).cpm(120/12)"), 12);
+        assert_eq!(extract_beats_per_bar("stack(s(\"bd\")).cpm(120/0)"), 4);
     }
 
     #[test]

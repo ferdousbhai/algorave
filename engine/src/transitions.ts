@@ -4,6 +4,21 @@ const MIN_TRANSITION_LEAD_CYCLES = 0.25;
 
 export type TransitionStyle = "blend" | "handoff" | "cut";
 
+export function resolveTransitionCycles(
+  style: "blend" | "handoff",
+  cycles?: number,
+): number {
+  if (cycles === undefined) {
+    return style === "blend"
+      ? DEFAULT_TRANSITION_CYCLES
+      : HANDOFF_TRANSITION_CYCLES;
+  }
+  if (!Number.isFinite(cycles) || cycles < 1) {
+    throw new Error("Transition cycles must be a finite number >= 1.");
+  }
+  return cycles;
+}
+
 export function getTransitionStartCycle(currentCycle: number): number {
   assertFiniteNumber(currentCycle, "current cycle");
   return Math.ceil(currentCycle + MIN_TRANSITION_LEAD_CYCLES);

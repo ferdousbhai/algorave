@@ -34,9 +34,8 @@ import {
 } from "./validation";
 import {
   buildTransitionCode,
-  DEFAULT_TRANSITION_CYCLES,
   getTransitionStartCycle,
-  HANDOFF_TRANSITION_CYCLES,
+  resolveTransitionCycles,
   type TransitionStyle,
 } from "./transitions";
 import { createSpectrumSampler } from "./spectrum-levels";
@@ -340,7 +339,10 @@ class AlgoraveEngine {
       const cps = Math.max(0.1, Number(getCps()) || 0.5);
       const remaining = Math.max(0, targetCycle - getTime());
       const expectedMs = (remaining / cps) * 1000;
-      const deadlineMs = Math.min(600_000, Math.max(20_000, expectedMs * 2 + 8_000));
+      // Web/HTML timers use a 32-bit signed integer millisecond delay (2^31 - 1);
+      // larger delays overflow to 1 ms in browsers and WebKit.
+      const MAX_SETTIMEOUT_MS = 2_147_483_647;
+      const deadlineMs = Math.min(MAX_SETTIMEOUT_MS, Math.max(20_000, expectedMs * 2 + 8_000));
       deadlineId = window.setTimeout(() => finish(true), deadlineMs);
 
       const poll = () => {
@@ -396,12 +398,7 @@ class AlgoraveEngine {
       }
 
       if (shouldTransition && (style === "blend" || style === "handoff")) {
-        const durationCycles =
-          cycles && Number.isFinite(cycles) && cycles > 0
-            ? Math.min(32, Math.max(1, cycles))
-            : style === "blend"
-              ? DEFAULT_TRANSITION_CYCLES
-              : HANDOFF_TRANSITION_CYCLES;
+        const durationCycles = resolveTransitionCycles(style, cycles);
         const startCycle = getTransitionStartCycle(getTime());
         const transitionCode = buildTransitionCode(
           fromCode,

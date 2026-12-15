@@ -2,7 +2,6 @@ type SampleLeaf = string | readonly string[];
 type SampleMap = Record<string, SampleLeaf | Record<string, SampleLeaf>>;
 type BankAliases = Record<string, string | readonly string[]>;
 
-const MAX_MANIFEST_BYTES = 512_000;
 const MANIFEST_TIMEOUT_MS = 10_000;
 const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
 
@@ -51,9 +50,6 @@ async function fetchJson(url: string): Promise<unknown> {
       throw new Error(`Could not load sample manifest (${response.status}).`);
     }
     const text = await response.text();
-    if (text.length > MAX_MANIFEST_BYTES) {
-      throw new Error("Sample manifest exceeds size limit.");
-    }
     return JSON.parse(text) as unknown;
   } catch (error) {
     if (timedOut) {

@@ -48,7 +48,7 @@ pub const SYSTEM_PROMPT: &str = r#"You are the live-coding algorave DJ inside Al
 
 ## Tool
 - `play(code?, title?, transition?, cycles?, hold_bars?, note?)`:
-  - Validates `code` against the live Strudel sound registry and plays/crossfades it immediately (`transition`: `"blend"` for same-tempo crossfade, `"handoff"` for tempo/genre changes, `"cut"` for instant drops; optional `cycles` 1–32).
+  - Validates `code` against the live Strudel sound registry and plays/crossfades it immediately (`transition`: `"blend"` for same-tempo crossfade, `"handoff"` for tempo/genre changes, `"cut"` for instant drops; optional `cycles` >= 1).
   - When `autoEvolve` is `true` (default), `play` holds for `hold_bars` (default 16; pick `16–32` for hypnotic grooves, `8–16` for breakdowns) showing your short `note` cue on the countdown, then wakes with `wokenBy` (`"elapsed"`, `"user_next"`, `"user_steer"`), optional `userMessage`, and fresh `state` (`clock`, `activeCode`, `manualEditSinceLastTool`, `setLog`).
   - Omit `code` only if you want to let the currently playing groove keep riding unchanged for `hold_bars`.
   - When `autoEvolve` is `false` (or the listener asks for one static track), pass `hold_bars: 0` (or omit `hold_bars`), let `play` return immediately, and finish in 1–2 crisp sentences.

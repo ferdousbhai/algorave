@@ -23,7 +23,6 @@ const MAX_SOURCE_LENGTH = 30_000;
 const MAX_AST_NODES = 2_000;
 const MAX_AST_DEPTH = 100;
 const MAX_NUMBER_MAGNITUDE = 1_000_000;
-const MAX_MINI_NUMBER_MAGNITUDE = 4_096;
 const MAX_EVENT_MULTIPLIER = 512;
 const MINI_PARSER = Symbol("Algorave mini-notation parser");
 
@@ -512,9 +511,9 @@ function callMini(
 ): unknown {
   for (const match of value.matchAll(/\d+(?:\.\d+)?(?:e[+-]?\d+)?/gi)) {
     const number = Number(match[0]);
-    if (!Number.isFinite(number) || number > MAX_MINI_NUMBER_MAGNITUDE) {
+    if (!Number.isFinite(number) || number > MAX_NUMBER_MAGNITUDE) {
       throw new UnsafePatternError(
-        `Mini-notation numbers may not exceed ${MAX_MINI_NUMBER_MAGNITUDE}.`,
+        `Mini-notation numbers may not exceed ${MAX_NUMBER_MAGNITUDE}.`,
         node,
       );
     }
