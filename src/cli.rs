@@ -371,17 +371,48 @@ fn skill_links(home: &Path) -> [PathBuf; 2] {
     [codex_dir.join("skills/algorave"), home.join(".claude/skills/algorave")]
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn ensure_regular_or_missing(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => Err(io::Error::other(format!("{} exists and is not a regular file", path.display()))),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn install_skill_in(home: &Path) -> io::Result<Value> {
     let shared = home.join(".agents/skills/algorave");
-    if shared.join("SKILL.md").exists() && !shared.join(SKILL_MARKER).is_file() {
-        return Err(io::Error::other(format!(
-            "{} already exists and is not managed by Algorave; move it away first",
-            shared.display()
-        )));
+    match fs::symlink_metadata(&shared) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(&shared)?,
+        Err(e) => return Err(e),
+        Ok(m) if !m.is_dir() => {
+            return Err(io::Error::other(format!(
+                "{} exists and is not a directory; move it away first",
+                shared.display()
+            )));
+        }
+        Ok(_) => {
+            if !is_regular_file(&shared.join(SKILL_MARKER)) && fs::read_dir(&shared)?.next().is_some() {
+                return Err(io::Error::other(format!(
+                    "{} already exists and is not managed by Algorave; move it away first",
+                    shared.display()
+                )));
+            }
+        }
     }
-    fs::create_dir_all(&shared)?;
-    atomic_write(&shared.join("SKILL.md"), SKILL_MD.as_bytes()).map_err(io::Error::other)?;
-    atomic_write(&shared.join(SKILL_MARKER), b"").map_err(io::Error::other)?;
+    let skill_path = shared.join("SKILL.md");
+    let marker_path = shared.join(SKILL_MARKER);
+    ensure_regular_or_missing(&skill_path)?;
+    ensure_regular_or_missing(&marker_path)?;
+    atomic_write(&skill_path, SKILL_MD.as_bytes()).map_err(io::Error::other)?;
+    atomic_write(&marker_path, b"").map_err(io::Error::other)?;
 
     let mut links = Vec::new();
     for entry in skill_links(home) {
@@ -394,23 +425,21 @@ fn install_skill_in(home: &Path) -> io::Result<Value> {
         }
     }
     let _ = fs::remove_file(declined_path(home));
-    Ok(json!({ "installed": shared.join("SKILL.md"), "links": links }))
+    Ok(json!({ "installed": skill_path, "links": links }))
 }
 
 fn uninstall_skill_in(home: &Path) -> io::Result<Value> {
     let shared = home.join(".agents/skills/algorave");
     let mut removed = Vec::new();
-    if shared.join(SKILL_MARKER).is_file() {
+    if is_real_dir(&shared) && is_regular_file(&shared.join(SKILL_MARKER)) {
         for entry in skill_links(home) {
             if fs::read_link(&entry).is_ok_and(|to| to == shared) {
                 fs::remove_file(&entry)?;
                 removed.push(entry);
             }
         }
-        match fs::remove_file(shared.join("SKILL.md")) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if is_regular_file(&shared.join("SKILL.md")) {
+            fs::remove_file(shared.join("SKILL.md"))?;
         }
         fs::remove_file(shared.join(SKILL_MARKER))?;
         let _ = fs::remove_dir(&shared);
@@ -453,8 +482,9 @@ fn ensure_skill_in(home: &Path) {
     }
     let shared = home.join(".agents/skills/algorave");
     let skill = shared.join("SKILL.md");
-    if shared.join(SKILL_MARKER).is_file()
-        && skill.is_file()
+    if is_real_dir(&shared)
+        && is_regular_file(&shared.join(SKILL_MARKER))
+        && is_regular_file(&skill)
         && fs::read(&skill).is_ok_and(|now| now != SKILL_MD.as_bytes())
     {
         let _ = atomic_write(&skill, SKILL_MD.as_bytes());
@@ -512,5 +542,20 @@ mod tests {
         fs::create_dir_all(&shared).unwrap();
         fs::write(shared.join("SKILL.md"), "user custom").unwrap();
         assert!(install_skill_in(home).is_err());
+
+        // Symlinked skill directory is never followed on install, refresh, or uninstall.
+        let sym_home = TempDir::new().unwrap();
+        let outside = sym_home.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SKILL.md"), "outside").unwrap();
+        fs::write(outside.join(SKILL_MARKER), "").unwrap();
+        let link = sym_home.path().join(".agents/skills/algorave");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&outside, &link).unwrap();
+        ensure_skill_in(sym_home.path());
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside");
+        assert!(install_skill_in(sym_home.path()).is_err());
+        let _ = uninstall_skill_in(sym_home.path()).unwrap();
+        assert_eq!(fs::read_to_string(outside.join("SKILL.md")).unwrap(), "outside");
     }
 }
