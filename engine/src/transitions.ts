@@ -24,6 +24,81 @@ export function getTransitionStartCycle(currentCycle: number): number {
   return Math.ceil(currentCycle + MIN_TRANSITION_LEAD_CYCLES);
 }
 
+export interface TransitionPrimitives<P> {
+  xfade: (from: P, position: P, to: P) => P;
+  signal: (fn: (cycle: number) => number) => P;
+  silence: P;
+}
+
+function clampUnit(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+export function buildTransitionPattern<P>(
+  from: P,
+  to: P,
+  startCycle: number,
+  durationCycles: number,
+  style: "blend" | "handoff",
+  primitives: TransitionPrimitives<P>,
+): P {
+  assertFiniteNumber(startCycle, "transition start");
+  assertFiniteNumber(durationCycles, "transition duration");
+  if (durationCycles <= 0) {
+    throw new Error("Transition duration must be greater than zero.");
+  }
+
+  const { xfade, signal, silence } = primitives;
+  if (style === "blend") {
+    return xfade(
+      from,
+      signal((cycle) => clampUnit((cycle - startCycle) / durationCycles)),
+      to,
+    );
+  }
+  const half = durationCycles / 2;
+  const fadeOut = xfade(
+    from,
+    signal((cycle) => clampUnit((cycle - startCycle) / half) / 2 + 0.5),
+    silence,
+  );
+  return xfade(
+    fadeOut,
+    signal((cycle) => clampUnit((cycle - (startCycle + half)) / half) / 2),
+    to,
+  );
+}
+
+export function composeTransitionPattern<P>(
+  fromPattern: P | null,
+  fromCode: string,
+  toPattern: P,
+  toCode: string,
+  startCycle: number,
+  durationCycles: number,
+  style: "blend" | "handoff",
+  primitives: TransitionPrimitives<P>,
+  fallbackEvaluate: (code: string) => P | null,
+): P | null {
+  if (fromPattern !== null) {
+    try {
+      return buildTransitionPattern(
+        fromPattern,
+        toPattern,
+        startCycle,
+        durationCycles,
+        style,
+        primitives,
+      );
+    } catch {
+      // Fall back to string-spliced transition source only if direct composition ever fails.
+    }
+  }
+  return fallbackEvaluate(
+    buildTransitionCode(fromCode, toCode, startCycle, durationCycles, style),
+  );
+}
+
 export function buildTransitionCode(
   fromCode: string,
   toCode: string,

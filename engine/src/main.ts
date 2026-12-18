@@ -14,8 +14,11 @@ import {
   samples,
   setAudioContext,
   setSuperdoughAudioController,
+  signal,
+  silence,
   soundAlias,
   soundMap,
+  xfade,
   type StrudelHap,
   type StrudelPattern,
   type StrudelRepl,
@@ -27,13 +30,12 @@ import {
   type SafeStrudelScope,
 } from "./safe-strudel";
 import {
-  auditHapSounds,
-  closestSoundNames,
-  describeValidationProblem,
-  type ValidationProblem,
+  evaluateAndAuditPattern,
+  orbitKeysFromHaps,
+  type AuditPatternResult,
 } from "./validation";
 import {
-  buildTransitionCode,
+  composeTransitionPattern,
   getTransitionStartCycle,
   resolveTransitionCycles,
   type TransitionStyle,
@@ -52,14 +54,14 @@ declare global {
       };
     };
     __algorave?: {
-      command: (rawJson: string) => void;
+      command: (rawOrMsg: CommandMessage | string) => void;
     };
   }
 }
 
 type PlaybackState = "stopped" | "loading" | "playing" | "transitioning" | "error";
 
-interface CommandMessage {
+export interface CommandMessage {
   id: number;
   cmd: string;
   code?: string;
@@ -68,6 +70,31 @@ interface CommandMessage {
   ambient?: Partial<AmbientLevels>;
   gain?: number;
   visible?: boolean;
+}
+
+export interface ValidateAndPlayResult {
+  ok: boolean;
+  valid: boolean;
+  problems?: string[];
+  error?: string;
+  playbackState?: PlaybackState;
+  activeCode?: string;
+  cycle?: number;
+  cps?: number;
+}
+
+export interface EngineRuntimeHooks {
+  repl?: StrudelRepl;
+  safeScope?: SafeStrudelScope;
+  evaluate?: (code: string) => StrudelPattern | null;
+  hasSound?: (name: string) => boolean;
+  availableSounds?: () => readonly string[];
+  getTime?: () => number;
+  getCps?: () => number;
+  hush?: () => void;
+  pruneOrbits?: (keep: ReadonlySet<string>) => void;
+  post?: (event: Record<string, unknown>) => void;
+  disableTimers?: boolean;
 }
 
 const VALIDATION_CYCLES = 4;
@@ -82,20 +109,21 @@ const RECOVERY_COOLDOWN_MS = 5000;
 
 async function resumeWithin(ctx: AudioContext, timeoutMs: number): Promise<void> {
   if (ctx.state === "running" || ctx.state === "closed") return;
-  let timer: number | undefined;
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
   const deadline = new Promise<void>((resolve) => {
-    timer = window.setTimeout(resolve, timeoutMs);
+    timer = globalThis.setTimeout(resolve, timeoutMs);
   });
   try {
     await Promise.race([ctx.resume(), deadline]);
   } catch {
     // Ignore autoplay or headless audio sink errors; retried on play.
   } finally {
-    if (timer !== undefined) window.clearTimeout(timer);
+    if (timer !== undefined) globalThis.clearTimeout(timer);
   }
 }
 
-class AlgoraveEngine {
+export class AlgoraveEngine {
+  private readonly hooks: EngineRuntimeHooks;
   private audioCtx: AudioContext | null = null;
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
   private mediaAudio: HTMLAudioElement | null = null;
@@ -113,10 +141,10 @@ class AlgoraveEngine {
   private playQueue: Promise<void> = Promise.resolve();
   private cancelCycleWait: (() => void) | null = null;
   private visible = true;
-  private frameTimer: number | null = null;
+  private frameTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private frameCounter = 0;
   private lastRanges: [number, number][] = [];
-  private watchdogTimer: number | null = null;
+  private watchdogTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private lastWatchdogTime = -1;
   private stalledTicks = 0;
   private recovering = false;
@@ -128,22 +156,47 @@ class AlgoraveEngine {
   private sampleSpectrum = createSpectrumSampler(1, SPECTRUM_BARS);
   private sampledBinCount = 1;
 
+  constructor(hooks: EngineRuntimeHooks = {}) {
+    this.hooks = hooks;
+    if (hooks.repl) this.repl = hooks.repl;
+    if (hooks.safeScope) this.safeScope = hooks.safeScope;
+  }
+
+  private currentCycle(): number {
+    if (this.hooks.getTime) {
+      const c = this.hooks.getTime();
+      return Number.isFinite(c) ? c : 0;
+    }
+    if (!this.repl) return 0;
+    const c = getTime();
+    return Number.isFinite(c) ? c : 0;
+  }
+
+  private currentCps(): number {
+    if (this.hooks.getCps) {
+      const s = this.hooks.getCps();
+      return Number.isFinite(s) && s > 0 ? s : 0.5;
+    }
+    if (!this.repl) return 0.5;
+    const s = Number(getCps());
+    return Number.isFinite(s) && s > 0 ? s : 0.5;
+  }
+
   post(event: Record<string, unknown>): void {
-    const handler = window.webkit?.messageHandlers?.algorave;
+    if (this.hooks.post) {
+      this.hooks.post(event);
+      return;
+    }
+    const handler =
+      typeof window !== "undefined" ? window.webkit?.messageHandlers?.algorave : undefined;
     if (handler) {
       handler.postMessage(JSON.stringify(event));
     }
   }
 
   emitState(): void {
-    let cycle = 0;
-    let cps = 0.5;
-    if (this.repl) {
-      const c = getTime();
-      const s = Number(getCps());
-      if (Number.isFinite(c)) cycle = c;
-      if (Number.isFinite(s) && s > 0) cps = s;
-    }
+    const cycle = this.currentCycle();
+    const cps = this.currentCps();
     this.post({
       type: "state",
       playbackState: this.playbackState,
@@ -156,6 +209,9 @@ class AlgoraveEngine {
   }
 
   async ensureInitialized(): Promise<void> {
+    if (this.hooks.repl && (this.hooks.safeScope || this.hooks.evaluate)) {
+      return;
+    }
     if (this.repl && this.safeScope && this.audioCtx && this.audioCtx.state !== "closed") {
       await resumeWithin(this.audioCtx, 800);
       return;
@@ -261,46 +317,69 @@ class AlgoraveEngine {
   }
 
   private interpret(code: string): StrudelPattern | null {
+    if (this.hooks.evaluate) {
+      return this.hooks.evaluate(code);
+    }
     if (!this.safeScope) throw new Error("Audio engine is not initialized.");
     const pattern = evaluateSafeStrudelExpression(code, this.safeScope);
     return isQueryablePattern<StrudelPattern>(pattern) ? pattern : null;
   }
 
+  private evaluateAndAudit(code: string): AuditPatternResult<StrudelPattern> {
+    const hasSound = this.hooks.hasSound ?? ((name: string) => getSound(name) != null);
+    const availableSounds =
+      this.hooks.availableSounds ?? (() => Object.keys(soundMap.get()));
+    return evaluateAndAuditPattern(
+      code,
+      (src) => this.interpret(src),
+      hasSound,
+      availableSounds,
+      VALIDATION_CYCLES,
+    );
+  }
+
   async validate(code: string): Promise<{ ok: boolean; problems: string[] }> {
     await this.ensureInitialized();
-    try {
-      const pattern = this.interpret(code);
-      if (!pattern) {
-        return {
-          ok: false,
-          problems: ["Pattern did not produce a playable Strudel expression."],
-        };
-      }
-      const haps = pattern.queryArc(0, VALIDATION_CYCLES);
-      if (haps.length === 0) {
-        const problem: ValidationProblem = { kind: "empty" };
-        return { ok: false, problems: [describeValidationProblem(problem)] };
-      }
-      const unknown = auditHapSounds(haps, (name) => getSound(name) != null);
-      if (unknown.length === 0) {
-        return { ok: true, problems: [] };
-      }
-      const available = Object.keys(soundMap.get());
-      const problem: ValidationProblem = {
-        kind: "unknown-sounds",
-        sounds: unknown.map((name) => ({
-          name,
-          suggestions: closestSoundNames(name, available),
-        })),
-      };
-      return { ok: false, problems: [describeValidationProblem(problem)] };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return {
-        ok: false,
-        problems: [describeValidationProblem({ kind: "evaluation", error: message })],
-      };
+    const audited = this.evaluateAndAudit(code);
+    return audited.ok ? { ok: true, problems: [] } : { ok: false, problems: audited.problems };
+  }
+
+  async validateAndPlay(
+    code: string,
+    style: TransitionStyle = "cut",
+    cycles?: number,
+  ): Promise<ValidateAndPlayResult> {
+    await this.ensureInitialized();
+    // Evaluate, audit sounds, and compute active orbit keys in a single pass BEFORE
+    // mutating playback state or cancelling any active transition.
+    const audited = this.evaluateAndAudit(code);
+    if (!audited.ok) {
+      return { ok: false, valid: false, problems: audited.problems };
     }
+    if (style === "blend" || style === "handoff") {
+      try {
+        resolveTransitionCycles(style, cycles);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { ok: false, valid: false, problems: [message] };
+      }
+    }
+    const played = await this.runPlayback(code, style, cycles, {
+      pattern: audited.pattern,
+      orbitKeys: audited.orbitKeys,
+    });
+    if (!played.ok) {
+      return { ok: false, valid: true, error: played.error };
+    }
+    return {
+      ok: true,
+      valid: true,
+      problems: [],
+      playbackState: this.playbackState,
+      activeCode: this.activeCode,
+      cycle: this.currentCycle(),
+      cps: this.currentCps(),
+    };
   }
 
   private waitForTurn(): Promise<() => void> {
@@ -320,15 +399,15 @@ class AlgoraveEngine {
 
   private waitForCycle(targetCycle: number, op: number): Promise<boolean> {
     return new Promise((resolve) => {
-      let timerId: number | undefined;
-      let deadlineId: number | undefined;
+      let timerId: ReturnType<typeof globalThis.setTimeout> | undefined;
+      let deadlineId: ReturnType<typeof globalThis.setTimeout> | undefined;
       let settled = false;
 
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
-        if (timerId !== undefined) window.clearTimeout(timerId);
-        if (deadlineId !== undefined) window.clearTimeout(deadlineId);
+        if (timerId !== undefined) globalThis.clearTimeout(timerId);
+        if (deadlineId !== undefined) globalThis.clearTimeout(deadlineId);
         if (this.cancelCycleWait === cancel) this.cancelCycleWait = null;
         resolve(ok);
       };
@@ -336,25 +415,25 @@ class AlgoraveEngine {
       const cancel = () => finish(false);
       this.cancelCycleWait = cancel;
 
-      const cps = Math.max(0.1, Number(getCps()) || 0.5);
-      const remaining = Math.max(0, targetCycle - getTime());
+      const cps = Math.max(0.1, this.currentCps());
+      const remaining = Math.max(0, targetCycle - this.currentCycle());
       const expectedMs = (remaining / cps) * 1000;
       // Web/HTML timers use a 32-bit signed integer millisecond delay (2^31 - 1);
       // larger delays overflow to 1 ms in browsers and WebKit.
       const MAX_SETTIMEOUT_MS = 2_147_483_647;
       const deadlineMs = Math.min(MAX_SETTIMEOUT_MS, Math.max(20_000, expectedMs * 2 + 8_000));
-      deadlineId = window.setTimeout(() => finish(true), deadlineMs);
+      deadlineId = globalThis.setTimeout(() => finish(true), deadlineMs);
 
       const poll = () => {
         if (op !== this.operationId) {
           finish(false);
           return;
         }
-        if (getTime() >= targetCycle) {
+        if (this.currentCycle() >= targetCycle) {
           finish(true);
           return;
         }
-        timerId = window.setTimeout(poll, TRANSITION_POLL_MS);
+        timerId = globalThis.setTimeout(poll, TRANSITION_POLL_MS);
       };
       poll();
     });
@@ -365,12 +444,22 @@ class AlgoraveEngine {
     style: TransitionStyle = "cut",
     cycles?: number,
   ): Promise<{ ok: boolean; error?: string }> {
+    return this.runPlayback(code, style, cycles, null);
+  }
+
+  private async runPlayback(
+    code: string,
+    style: TransitionStyle,
+    cycles: number | undefined,
+    preAudited: { pattern: StrudelPattern; orbitKeys: Set<string> } | null,
+  ): Promise<{ ok: boolean; error?: string }> {
     const op = ++this.operationId;
     this.cancelWait();
     const shouldTransition =
       style !== "cut" &&
       this.playbackState === "playing" &&
-      this.activeCode.trim().length > 0;
+      (this.activePattern !== null || this.activeCode.trim().length > 0);
+    const fromPattern = this.activePattern;
     const fromCode = this.activeCode;
     this.playbackState = shouldTransition ? "transitioning" : "loading";
     this.lastError = null;
@@ -391,23 +480,26 @@ class AlgoraveEngine {
         return { ok: false, error: "Strudel REPL is not ready." };
       }
 
-      // Always validate candidate before touching live scheduler.
-      const candidate = this.interpret(code);
+      const candidate = preAudited ? preAudited.pattern : this.interpret(code);
       if (!candidate) {
         throw new Error("Pattern did not produce a playable Strudel expression.");
       }
+      const orbitKeys = preAudited ? preAudited.orbitKeys : activeOrbitKeys(candidate);
 
       if (shouldTransition && (style === "blend" || style === "handoff")) {
         const durationCycles = resolveTransitionCycles(style, cycles);
-        const startCycle = getTransitionStartCycle(getTime());
-        const transitionCode = buildTransitionCode(
+        const startCycle = getTransitionStartCycle(this.currentCycle());
+        const transitionPattern = composeTransitionPattern(
+          fromPattern,
           fromCode,
+          candidate,
           code,
           startCycle,
           durationCycles,
           style,
+          { xfade, signal, silence },
+          (src) => this.interpret(src),
         );
-        const transitionPattern = this.interpret(transitionCode);
         if (transitionPattern) {
           await this.repl.setPattern(transitionPattern, true);
           this.activePattern = transitionPattern;
@@ -422,12 +514,12 @@ class AlgoraveEngine {
       }
 
       if (!shouldTransition) {
-        this.pruneOrbits(activeOrbitKeys(candidate));
+        this.pruneOrbits(orbitKeys);
       }
       await this.repl.setPattern(candidate, true);
       if (op !== this.operationId) return { ok: false, error: "Cancelled" };
       if (shouldTransition) {
-        this.pruneOrbits(activeOrbitKeys(candidate));
+        this.pruneOrbits(orbitKeys);
       }
       this.activePattern = candidate;
       this.activeCode = code;
@@ -440,11 +532,12 @@ class AlgoraveEngine {
       return { ok: true };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (shouldTransition && fromCode) {
+      if (shouldTransition && (fromPattern !== null || fromCode)) {
+        this.activePattern = fromPattern;
         this.playbackState = "playing";
         this.lastError = message;
       } else {
-        hush();
+        (this.hooks.hush ?? hush)();
         this.activePattern = null;
         this.playbackState = "error";
         this.lastError = message;
@@ -462,7 +555,7 @@ class AlgoraveEngine {
   stop(): void {
     ++this.operationId;
     this.cancelWait();
-    hush();
+    (this.hooks.hush ?? hush)();
     this.pruneOrbits(new Set());
     this.activePattern = null;
     this.playbackState = "stopped";
@@ -477,6 +570,10 @@ class AlgoraveEngine {
 
   /** Disconnect unused Superdough orbits so ConvolverNode reverb threads never accumulate across long DJ sets. */
   private pruneOrbits(keep: ReadonlySet<string>): void {
+    if (this.hooks.pruneOrbits) {
+      this.hooks.pruneOrbits(keep);
+      return;
+    }
     try {
       const controller = getSuperdoughAudioController() as unknown as {
         nodes?: Record<string, { disconnect?: () => void }>;
@@ -530,13 +627,13 @@ class AlgoraveEngine {
   }
 
   private startTelemetry(): void {
-    if (!this.visible || this.frameTimer !== null) return;
-    this.frameTimer = window.setInterval(() => this.emitFrame(), FRAME_INTERVAL_MS);
+    if (this.hooks.disableTimers || !this.visible || this.frameTimer !== null) return;
+    this.frameTimer = globalThis.setInterval(() => this.emitFrame(), FRAME_INTERVAL_MS);
   }
 
   private stopTelemetry(): void {
     if (this.frameTimer !== null) {
-      window.clearInterval(this.frameTimer);
+      globalThis.clearInterval(this.frameTimer);
       this.frameTimer = null;
     }
     this.frameCounter = 0;
@@ -544,17 +641,18 @@ class AlgoraveEngine {
   }
 
   private startWatchdog(): void {
+    if (this.hooks.disableTimers) return;
     this.lastWatchdogTime = this.audioCtx?.currentTime ?? -1;
     this.stalledTicks = 0;
     if (this.watchdogTimer !== null) return;
-    this.watchdogTimer = window.setInterval(() => {
+    this.watchdogTimer = globalThis.setInterval(() => {
       void this.checkAudioClock();
     }, WATCHDOG_INTERVAL_MS);
   }
 
   private stopWatchdog(): void {
     if (this.watchdogTimer !== null) {
-      window.clearInterval(this.watchdogTimer);
+      globalThis.clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
     this.lastWatchdogTime = -1;
@@ -764,6 +862,19 @@ class AlgoraveEngine {
           reply(true, result);
           break;
         }
+        case "validate_and_play": {
+          const result = await this.validateAndPlay(
+            msg.code ?? "",
+            msg.style ?? "cut",
+            msg.cycles,
+          );
+          if (!result.valid) {
+            reply(true, result);
+          } else {
+            reply(result.ok, result, result.error);
+          }
+          break;
+        }
         case "play": {
           const result = await this.play(
             msg.code ?? "",
@@ -803,21 +914,12 @@ class AlgoraveEngine {
 }
 
 function activeOrbitKeys(pattern: StrudelPattern): Set<string> {
-  const keys = new Set<string>();
   try {
-    for (const hap of pattern.queryArc(0, VALIDATION_CYCLES)) {
-      const val = hap.value;
-      if (val && typeof val === "object" && val.orbit !== undefined && val.orbit !== null) {
-        keys.add(String(val.orbit));
-      } else {
-        keys.add("0");
-      }
-    }
+    return orbitKeysFromHaps(pattern.queryArc(0, VALIDATION_CYCLES));
   } catch {
     // Keep all existing orbits if inspection fails.
     return new Set(["0", "1", "2", "3", "4", "5", "6", "7"]);
   }
-  return keys;
 }
 
 function sourceRangesFromHaps(haps: readonly StrudelHap[]): [number, number][] {
@@ -834,37 +936,42 @@ function sourceRangesFromHaps(haps: readonly StrudelHap[]): [number, number][] {
   return ranges;
 }
 
-const engine = new AlgoraveEngine();
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  const engine = new AlgoraveEngine();
 
-window.__algorave = {
-  command(rawJson: string) {
-    try {
-      const msg = JSON.parse(rawJson) as CommandMessage;
-      void engine.handleCommand(msg);
-    } catch (err) {
-      engine.post({
-        type: "error",
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  },
-};
+  window.__algorave = {
+    command(rawOrMsg: CommandMessage | string) {
+      try {
+        const msg =
+          typeof rawOrMsg === "string"
+            ? (JSON.parse(rawOrMsg) as CommandMessage)
+            : rawOrMsg;
+        void engine.handleCommand(msg);
+      } catch (err) {
+        engine.post({
+          type: "error",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+  };
 
-window.addEventListener("error", (ev) => {
-  engine.post({ type: "error", error: ev.message || "Audio engine script error" });
-});
-window.addEventListener("unhandledrejection", (ev) => {
-  const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
-  engine.post({ type: "error", error: reason });
-});
-document.addEventListener("visibilitychange", () => {
-  engine.onVisibilityChange();
-});
-
-// Boot audio & sound registry eagerly on page load (media-playback-requires-user-gesture=false).
-void engine.ensureInitialized().catch((err) => {
-  engine.post({
-    type: "error",
-    error: err instanceof Error ? err.message : String(err),
+  window.addEventListener("error", (ev) => {
+    engine.post({ type: "error", error: ev.message || "Audio engine script error" });
   });
-});
+  window.addEventListener("unhandledrejection", (ev) => {
+    const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
+    engine.post({ type: "error", error: reason });
+  });
+  document.addEventListener("visibilitychange", () => {
+    engine.onVisibilityChange();
+  });
+
+  // Boot audio & sound registry eagerly on page load (media-playback-requires-user-gesture=false).
+  void engine.ensureInitialized().catch((err) => {
+    engine.post({
+      type: "error",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}

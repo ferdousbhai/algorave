@@ -8,6 +8,8 @@ export interface AmbientLevels {
 const NOISE_SECONDS = 4;
 const GLIDE_SECONDS = 0.4;
 const LAYER_HEADROOM = 0.5;
+/** Delay past the 0.4 s fade-to-zero before tearing down the Web Audio DSP graph. */
+export const AMBIENT_TEARDOWN_DELAY_MS = Math.ceil(GLIDE_SECONDS * 1000) + 50;
 
 function levelGain(level: number): number {
   const clamped = Math.min(1, Math.max(0, level));
@@ -29,8 +31,14 @@ export class AmbientMixer {
   private swell: OscillatorNode | null = null;
   private master: GainNode | null = null;
   private gains: Record<keyof AmbientLevels, GainNode> | null = null;
+  private nodes: AudioNode[] = [];
+  private teardownTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private levels: AmbientLevels = { rain: 0, brown: 0, pink: 0, white: 0 };
   private audible = false;
+
+  get isActive(): boolean {
+    return this.master !== null;
+  }
 
   setLevels(
     levels: Partial<AmbientLevels>,
@@ -56,13 +64,25 @@ export class AmbientMixer {
   }
 
   stop(): void {
+    this.cancelTeardown();
     try {
       this.source?.stop();
-      this.swell?.stop();
-      this.master?.disconnect();
     } catch {
-      // Context may already be closed.
+      // Source may already be stopped or context closed.
     }
+    try {
+      this.swell?.stop();
+    } catch {
+      // Oscillator may already be stopped or context closed.
+    }
+    for (const node of this.nodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore already-disconnected nodes.
+      }
+    }
+    this.nodes = [];
     this.context = null;
     this.output = null;
     this.source = null;
@@ -71,23 +91,46 @@ export class AmbientMixer {
     this.gains = null;
   }
 
+  private isWanted(): boolean {
+    return (
+      this.audible &&
+      (this.levels.rain > 0 ||
+        this.levels.brown > 0 ||
+        this.levels.pink > 0 ||
+        this.levels.white > 0)
+    );
+  }
+
+  private cancelTeardown(): void {
+    if (this.teardownTimer !== null) {
+      globalThis.clearTimeout(this.teardownTimer);
+      this.teardownTimer = null;
+    }
+  }
+
+  private scheduleTeardown(): void {
+    if (this.teardownTimer !== null || !this.master) return;
+    this.teardownTimer = globalThis.setTimeout(() => {
+      this.teardownTimer = null;
+      if (!this.isWanted()) {
+        this.stop();
+      }
+    }, AMBIENT_TEARDOWN_DELAY_MS);
+  }
+
   private sync(context: AudioContext | null, output: AudioNode | null): void {
     const targetOutput = output ?? context?.destination ?? null;
     if ((this.context && this.context !== context) || (this.output && targetOutput && this.output !== targetOutput)) {
       this.stop();
     }
-    const wanted =
-      this.audible &&
-      (this.levels.rain > 0 ||
-        this.levels.brown > 0 ||
-        this.levels.pink > 0 ||
-        this.levels.white > 0);
-    if (!wanted) {
+    if (!this.isWanted()) {
       if (this.master && this.context) {
         glide(this.master.gain, 0, this.context);
+        this.scheduleTeardown();
       }
       return;
     }
+    this.cancelTeardown();
     if (!context || context.state === "closed" || !targetOutput) return;
     if (!this.master) {
       this.build(context, targetOutput);
@@ -101,22 +144,28 @@ export class AmbientMixer {
   }
 
   private build(context: AudioContext, output: AudioNode): void {
+    const nodes: AudioNode[] = [];
+    const track = <T extends AudioNode>(node: T): T => {
+      nodes.push(node);
+      return node;
+    };
+
     const frames = Math.floor(context.sampleRate * NOISE_SECONDS);
     const buffer = context.createBuffer(2, frames, context.sampleRate);
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
       for (let i = 0; i < frames; i++) data[i] = Math.random() * 2 - 1;
     }
-    const source = context.createBufferSource();
+    const source = track(context.createBufferSource());
     source.buffer = buffer;
     source.loop = true;
 
-    const master = context.createGain();
+    const master = track(context.createGain());
     master.gain.value = 0;
     master.connect(output);
 
     const makeGain = (): GainNode => {
-      const g = context.createGain();
+      const g = track(context.createGain());
       g.gain.value = 0;
       g.connect(master);
       return g;
@@ -128,43 +177,43 @@ export class AmbientMixer {
       white: makeGain(),
     };
 
-    const white = context.createGain();
+    const white = track(context.createGain());
     white.gain.value = 0.25;
     source.connect(white).connect(gains.white);
 
-    source.connect(onePole(context, 0.995, 0.02)).connect(gains.brown);
+    source.connect(track(onePole(context, 0.995, 0.02))).connect(gains.brown);
 
-    const pink = context.createGain();
+    const pink = track(context.createGain());
     pink.gain.value = 0.11;
-    source.connect(onePole(context, 0.99765, 0.099046)).connect(pink);
-    source.connect(onePole(context, 0.963, 0.2965164)).connect(pink);
-    source.connect(onePole(context, 0.57, 1.0526913)).connect(pink);
-    const direct = context.createGain();
+    source.connect(track(onePole(context, 0.99765, 0.099046))).connect(pink);
+    source.connect(track(onePole(context, 0.963, 0.2965164))).connect(pink);
+    source.connect(track(onePole(context, 0.57, 1.0526913))).connect(pink);
+    const direct = track(context.createGain());
     direct.gain.value = 0.1848;
     source.connect(direct).connect(pink);
     pink.connect(gains.pink);
 
-    const hiss = context.createBiquadFilter();
+    const hiss = track(context.createBiquadFilter());
     hiss.type = "highpass";
     hiss.frequency.value = 700;
     hiss.Q.value = 0.5;
-    const air = context.createBiquadFilter();
+    const air = track(context.createBiquadFilter());
     air.type = "lowpass";
     air.frequency.value = 3_500;
-    const wash = context.createBiquadFilter();
+    const wash = track(context.createBiquadFilter());
     wash.type = "bandpass";
     wash.frequency.value = 450;
     wash.Q.value = 0.6;
-    const washLevel = context.createGain();
+    const washLevel = track(context.createGain());
     washLevel.gain.value = 1.6;
-    const rain = context.createGain();
+    const rain = track(context.createGain());
     rain.gain.value = 0.4;
     source.connect(hiss).connect(air).connect(rain);
     source.connect(wash).connect(washLevel).connect(rain);
 
-    const swell = context.createOscillator();
+    const swell = track(context.createOscillator());
     swell.frequency.value = 0.11;
-    const swellDepth = context.createGain();
+    const swellDepth = track(context.createGain());
     swellDepth.gain.value = 0.08;
     swell.connect(swellDepth).connect(rain.gain);
     rain.connect(gains.rain);
@@ -172,6 +221,7 @@ export class AmbientMixer {
     source.start();
     swell.start();
 
+    this.nodes = nodes;
     this.context = context;
     this.output = output;
     this.source = source;

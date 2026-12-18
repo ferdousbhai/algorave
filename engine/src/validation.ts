@@ -17,27 +17,105 @@ export type AuditableHapValue =
   | {
       readonly s?: number | string | null;
       readonly bank?: number | string | null;
+      readonly orbit?: number | string | null;
     };
 
 export interface AuditableHap {
   readonly value?: AuditableHapValue;
 }
 
+export interface HapAuditAndOrbits {
+  unknownSounds: string[];
+  orbitKeys: Set<string>;
+}
+
+export type AuditPatternResult<P> =
+  | { ok: true; pattern: P; orbitKeys: Set<string> }
+  | { ok: false; problems: string[] };
+
+function hapOrbitKey(hap: AuditableHap): string {
+  const val = hap.value;
+  return val && typeof val === "object" && val.orbit !== undefined && val.orbit !== null
+    ? String(val.orbit)
+    : "0";
+}
+
+export function orbitKeysFromHaps(haps: readonly AuditableHap[]): Set<string> {
+  const keys = new Set<string>();
+  for (const hap of haps) {
+    keys.add(hapOrbitKey(hap));
+  }
+  return keys;
+}
+
+export function auditHapsAndOrbits(
+  haps: readonly AuditableHap[],
+  hasSound: (name: string) => boolean,
+): HapAuditAndOrbits {
+  const unknownSounds: string[] = [];
+  const seen = new Set<string>();
+  const orbitKeys = new Set<string>();
+
+  for (const hap of haps) {
+    orbitKeys.add(hapOrbitKey(hap));
+    const resolved = hapSoundName(hap);
+    if (resolved === null || seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (!hasSound(resolved)) unknownSounds.push(resolved);
+  }
+
+  return { unknownSounds, orbitKeys };
+}
+
 export function auditHapSounds(
   haps: readonly AuditableHap[],
   hasSound: (name: string) => boolean,
 ): string[] {
-  const unknown: string[] = [];
-  const seen = new Set<string>();
+  return auditHapsAndOrbits(haps, hasSound).unknownSounds;
+}
 
-  for (const hap of haps) {
-    const resolved = hapSoundName(hap);
-    if (resolved === null || seen.has(resolved)) continue;
-    seen.add(resolved);
-    if (!hasSound(resolved)) unknown.push(resolved);
+export function evaluateAndAuditPattern<
+  P extends { queryArc: (begin: number, end: number) => readonly AuditableHap[] },
+>(
+  code: string,
+  evaluate: (code: string) => P | null,
+  hasSound: (name: string) => boolean,
+  availableSounds: () => readonly string[],
+  validationCycles = 4,
+): AuditPatternResult<P> {
+  try {
+    const pattern = evaluate(code);
+    if (!pattern) {
+      return {
+        ok: false,
+        problems: ["Pattern did not produce a playable Strudel expression."],
+      };
+    }
+    const haps = pattern.queryArc(0, validationCycles);
+    if (haps.length === 0) {
+      const problem: ValidationProblem = { kind: "empty" };
+      return { ok: false, problems: [describeValidationProblem(problem)] };
+    }
+    const { unknownSounds, orbitKeys } = auditHapsAndOrbits(haps, hasSound);
+    if (unknownSounds.length === 0) {
+      return { ok: true, pattern, orbitKeys };
+    }
+    const available = availableSounds();
+    const problem: ValidationProblem = {
+      kind: "unknown-sounds",
+      sounds: unknownSounds.map((name) => ({
+        name,
+        suggestions: closestSoundNames(name, available),
+      })),
+    };
+    return { ok: false, problems: [describeValidationProblem(problem)] };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      problems: [describeValidationProblem({ kind: "evaluation", error: message })],
+    };
   }
-
-  return unknown;
 }
 
 function hapSoundName(hap: AuditableHap): string | null {

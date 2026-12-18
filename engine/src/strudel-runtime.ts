@@ -42,7 +42,7 @@ export function scopeSource() {
   return { ...core, ...mini, ...tonal, ...webaudio, ...core.strudelScope };
 }
 
-export const { getCps, getTime, register } = core;
+export const { getCps, getTime, register, signal, silence, xfade } = core;
 export const {
   aliasBank,
   getAudioContext,

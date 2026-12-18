@@ -23,6 +23,9 @@ const DISABLED_VALUES: &[&str] = &["none", "off", "false", "0", "disabled"];
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 const SAMPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const LLM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const LLM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 // Defensive memory bounds for local/proxy OpenAI JSON replies (matching MAX_SAMPLE_BYTES in samples.rs).
 pub const MAX_MODELS_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHAT_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -474,7 +477,7 @@ pub fn normalize_v1_url(raw: &str) -> String {
     if !after_scheme.contains('/') { format!("{with_scheme}/v1") } else { with_scheme }
 }
 
-/// Shared HTTP/TLS connection pool for loopback and tailnet LLM endpoints.
+/// Shared HTTP/TLS connection pool for loopback and tailnet LLM probes.
 /// Always bypasses system proxies so local/tailnet traffic and Bearer keys never leak.
 pub fn llm_http_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -487,6 +490,26 @@ pub fn llm_http_agent() -> &'static ureq::Agent {
             .build()
             .into()
     })
+}
+
+/// Per-session HTTP/TLS agent for streaming LLM completions with instant socket shutdown.
+///
+/// Reuses keep-alive HTTP and rustls HTTPS connections across rounds in a session, splits
+/// connect (~10 s) and per-read idle timeouts (no global timeout killing active streams),
+/// bypasses system proxies, and supports immediate `TcpStream::shutdown(Shutdown::Both)`
+/// on both HTTP and HTTPS via `ureq::Agent::shutdown()`.
+pub fn new_cancelable_llm_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .proxy(None)
+        .timeout_resolve(Some(LLM_CONNECT_TIMEOUT))
+        .timeout_connect(Some(LLM_CONNECT_TIMEOUT))
+        .timeout_per_read(Some(LLM_IDLE_READ_TIMEOUT))
+        .timeout_per_write(Some(LLM_WRITE_TIMEOUT))
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
+        .build()
+        .into()
 }
 
 /// Shared HTTP/TLS connection pool for public CDN sample fetches (GitHub raw).

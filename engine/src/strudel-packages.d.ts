@@ -48,6 +48,13 @@ declare module "@strudel/core" {
   export function evalScope(...modules: readonly object[]): Promise<void>;
   export function getCps(): number | undefined;
   export function getTime(): number;
+  export const silence: StrudelPattern;
+  export function signal(fn: (cycle: number) => number): StrudelPattern;
+  export function xfade(
+    from: StrudelPattern,
+    position: StrudelPattern,
+    to: StrudelPattern,
+  ): StrudelPattern;
   export function register(
     name: "cpm",
     implementation: (

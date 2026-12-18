@@ -93,9 +93,11 @@ pub fn send_request(path: &Path, request: &Value, read_timeout: Option<Duration>
 pub type RequestHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
 /// RAII listener bound by the running Algorave GTK window.
+/// Uses blocking `accept()` (zero idle wakeups) woken cleanly by self-connect on `Drop`.
 pub struct ControlServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ControlServer {
@@ -115,32 +117,46 @@ impl ControlServer {
 
         let listener = UnixListener::bind(&path).map_err(|e| format!("bind {}: {e}", path.display()))?;
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-        listener.set_nonblocking(true).map_err(|e| format!("set_nonblocking: {e}"))?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
-        std::thread::spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let handler = handler.clone();
-                        std::thread::spawn(move || handle_client(stream, handler));
+        let thread = std::thread::Builder::new()
+            .name("algorave-control".to_string())
+            .spawn(move || {
+                loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let handler = handler.clone();
+                            std::thread::spawn(move || handle_client(stream, handler));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            if stop_flag.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(40));
-                    }
-                    Err(_) => break,
                 }
-            }
-        });
+            })
+            .map_err(|e| format!("spawn control accept thread: {e}"))?;
 
-        Ok(Self { path, stop })
+        Ok(Self { path, stop, thread: Some(thread) })
     }
 }
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        // Self-connect wakes the blocking accept() call immediately before unlinking the socket.
+        let woke = UnixStream::connect(&self.path).is_ok();
+        if let Some(handle) = self.thread.take()
+            && (woke || handle.is_finished())
+        {
+            let _ = handle.join();
+        }
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -201,6 +217,31 @@ mod tests {
             assert!(err.contains("unknown cmd"));
         }
         assert!(!sock.exists(), "socket should be removed when ControlServer drops");
+    }
+
+    #[test]
+    fn control_server_blocking_accept_drops_instantly_via_self_connect() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("control.sock");
+        let srv = ControlServer::start(sock.clone(), Arc::new(|_| Ok(json!({ "ok": true })))).unwrap();
+        assert!(is_running(&sock));
+
+        let start = std::time::Instant::now();
+        drop(srv);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "blocking ControlServer drop should wake immediately via self-connect (took {elapsed:?})"
+        );
+        assert!(!sock.exists());
+
+        // Even if the socket file was externally removed before drop, Drop does not deadlock.
+        let sock2 = dir.path().join("removed.sock");
+        let srv2 = ControlServer::start(sock2.clone(), Arc::new(|_| Ok(json!({})))).unwrap();
+        fs::remove_file(&sock2).unwrap();
+        let start2 = std::time::Instant::now();
+        drop(srv2);
+        assert!(start2.elapsed() < Duration::from_millis(200));
     }
 
     #[test]

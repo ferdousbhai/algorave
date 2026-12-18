@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { beforeAll, describe, expect, it } from "vitest";
-import { evalScope, strudelScope } from "@strudel/core";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { evalScope, signal, silence, strudelScope, xfade, type StrudelPattern, type StrudelRepl } from "@strudel/core";
 import {
   createSafeStrudelScope,
   evaluateSafeStrudelExpression,
@@ -10,8 +10,15 @@ import {
   type SafeStrudelScope,
 } from "./safe-strudel";
 import { auditHapSounds, closestSoundNames, type AuditableHap } from "./validation";
-import { buildTransitionCode, resolveTransitionCycles } from "./transitions";
+import {
+  buildTransitionCode,
+  buildTransitionPattern,
+  composeTransitionPattern,
+  resolveTransitionCycles,
+} from "./transitions";
 import { loadPinnedSamples } from "./pinned-samples";
+import { AlgoraveEngine } from "./main";
+import { AMBIENT_TEARDOWN_DELAY_MS, AmbientMixer } from "./ambient-layers";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -126,6 +133,25 @@ function assertValidAndAudited(label: string, code: string): void {
   expect(haps.length, `${label}: expected events`).toBeGreaterThan(0);
   const unknown = auditHapSounds(haps, (name) => soundRegistry.has(name.toLowerCase()));
   expect(unknown, `${label}: unknown sounds`).toEqual([]);
+  const target = evaluatePattern('s("bd*4")') as unknown as StrudelPattern;
+  const directBlend = buildTransitionPattern(
+    pattern as unknown as StrudelPattern,
+    target,
+    8,
+    4,
+    "blend",
+    { xfade, signal, silence },
+  );
+  expect(directBlend.queryArc(9, 10).length, `${label}: direct blend crossfade`).toBeGreaterThan(0);
+  const directHandoff = buildTransitionPattern(
+    pattern as unknown as StrudelPattern,
+    target,
+    8,
+    4,
+    "handoff",
+    { xfade, signal, silence },
+  );
+  expect(directHandoff.queryArc(8, 12).length, `${label}: direct handoff crossfade`).toBeGreaterThan(0);
   const blended = evaluatePattern(buildTransitionCode(code, 's("bd*4")', 8, 4, "blend"));
   expect(blended.queryArc(9, 10).length, `${label}: blend crossfade`).toBeGreaterThan(0);
   const handoff = evaluatePattern(buildTransitionCode(code, 's("bd*4")', 8, 4, "handoff"));
@@ -287,5 +313,320 @@ describe("algorave expanded vocabulary & safety", () => {
     expect(bundle).toMatch(
       /maxChannelCount;if\([A-Za-z_$][\w$]*>0\)try\{this\.audioContext\.destination\.channelCount=[A-Za-z_$][\w$]*\}catch\{\}/,
     );
+  });
+});
+
+describe("atomic validate_and_play and direct xfade transitions", () => {
+  it("composes blend and handoff directly on evaluated StrudelPattern objects with preserved locations", () => {
+    const fromCode = 's("bd*4").gain(.8)';
+    const toCode = 'note("c2 eb2").s("sawtooth").gain(.6)';
+    const fromPat = evaluatePattern(fromCode) as unknown as StrudelPattern;
+    const toPat = evaluatePattern(toCode) as unknown as StrudelPattern;
+
+    const blendDirect = buildTransitionPattern(fromPat, toPat, 8, 4, "blend", {
+      xfade,
+      signal,
+      silence,
+    });
+    const blendMidHaps = blendDirect.queryArc(9.5, 10.5);
+    expect(blendMidHaps.length).toBeGreaterThan(0);
+    // Direct xfade retains original source locations on both patterns without string-splice offset shift.
+    const locations = blendMidHaps.flatMap((h) => h.context?.locations ?? []);
+    expect(locations.length).toBeGreaterThan(0);
+    expect(locations.some((loc) => loc.start < fromCode.length)).toBe(true);
+
+    const handoffDirect = buildTransitionPattern(fromPat, toPat, 8, 4, "handoff", {
+      xfade,
+      signal,
+      silence,
+    });
+    expect(handoffDirect.queryArc(8, 10).length).toBeGreaterThan(0);
+    expect(handoffDirect.queryArc(10, 12).length).toBeGreaterThan(0);
+
+    // Fallback to buildTransitionCode is only called when fromPattern is null.
+    let fallbackCalls = 0;
+    const directRes = composeTransitionPattern(
+      fromPat,
+      fromCode,
+      toPat,
+      toCode,
+      8,
+      4,
+      "blend",
+      { xfade, signal, silence },
+      (src) => {
+        fallbackCalls++;
+        return evaluatePattern(src) as unknown as StrudelPattern;
+      },
+    );
+    expect(directRes).not.toBeNull();
+    expect(fallbackCalls).toBe(0);
+
+    const fallbackRes = composeTransitionPattern(
+      null,
+      fromCode,
+      toPat,
+      toCode,
+      8,
+      4,
+      "handoff",
+      { xfade, signal, silence },
+      (src) => {
+        fallbackCalls++;
+        return evaluatePattern(src) as unknown as StrudelPattern;
+      },
+    );
+    expect(fallbackRes).not.toBeNull();
+    expect(fallbackCalls).toBe(1);
+  });
+
+  it("evaluates once, queries once for audit + orbits, xfade-composes directly, and rejects invalid code without disrupting audio", async () => {
+    let nowCycle = 0;
+    let evalCount = 0;
+    let queryCount = 0;
+    let hushCount = 0;
+    const setPatterns: StrudelPattern[] = [];
+    const prunedOrbits: ReadonlySet<string>[] = [];
+    const posted: Record<string, unknown>[] = [];
+
+    const mockRepl: StrudelRepl = {
+      scheduler: { cps: 0.5, now: () => nowCycle },
+      async setPattern(pattern) {
+        setPatterns.push(pattern);
+        // Simulate transition advancing to completion on the next tick.
+        if (setPatterns.length === 2 || setPatterns.length === 4) {
+          nowCycle += 10;
+        }
+        return pattern;
+      },
+      stop() {
+        hushCount++;
+      },
+    };
+
+    const engine = new AlgoraveEngine({
+      repl: mockRepl,
+      safeScope,
+      evaluate(code) {
+        evalCount++;
+        const raw = evaluateSafeStrudelExpression(code, safeScope);
+        if (!isQueryablePattern<StrudelPattern>(raw)) return null;
+        return new Proxy(raw, {
+          get(target, prop, receiver) {
+            if (prop === "queryArc") {
+              return (...args: Parameters<StrudelPattern["queryArc"]>) => {
+                queryCount++;
+                return target.queryArc(...args);
+              };
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      },
+      hasSound: (name) => soundRegistry.has(name.toLowerCase()),
+      availableSounds: () => [...soundRegistry],
+      getTime: () => nowCycle,
+      getCps: () => 0.5,
+      hush: () => {
+        hushCount++;
+      },
+      pruneOrbits: (keep) => {
+        prunedOrbits.push(new Set(keep));
+      },
+      post: (ev) => {
+        posted.push(ev);
+      },
+      disableTimers: true,
+    });
+
+    // 1. Opening cut: exactly 1 evaluate, 1 queryArc(0, 4), extracts orbit keys {0, 3}.
+    const openCode = 'stack(s("bd*4").orbit(0), note("c2 eb2").s("sawtooth").orbit(3))';
+    const r1 = await engine.validateAndPlay(openCode, "cut");
+    expect(r1.ok).toBe(true);
+    expect(r1.valid).toBe(true);
+    expect(r1.playbackState).toBe("playing");
+    expect(r1.activeCode).toBe(openCode);
+    expect(evalCount).toBe(1);
+    expect(queryCount).toBe(1);
+    expect(prunedOrbits).toEqual([new Set(["0", "3"])]);
+    expect(setPatterns).toHaveLength(1);
+
+    // 2. Blend transition: still ONLY 1 evaluate (NO string-splice re-parse of from/to!) and 1 queryArc!
+    evalCount = 0;
+    queryCount = 0;
+    const blendCode = 'stack(s("bd*4, hh*8").orbit(1), note("c2 g2").s("sine").orbit(2))';
+    const r2 = await engine.validateAndPlay(blendCode, "blend", 4);
+    expect(r2.ok).toBe(true);
+    expect(r2.valid).toBe(true);
+    expect(r2.activeCode).toBe(blendCode);
+    expect(evalCount).toBe(1);
+    expect(queryCount).toBe(1);
+    // setPatterns[1] = direct xfade transition pattern, setPatterns[2] = final candidate.
+    expect(setPatterns).toHaveLength(3);
+    expect(prunedOrbits.at(-1)).toEqual(new Set(["1", "2"]));
+
+    // 3. Handoff transition: also 1 evaluate and 1 queryArc.
+    evalCount = 0;
+    queryCount = 0;
+    const handoffCode = 'note("c3 e3 g3").s("piano").orbit(4)';
+    const r3 = await engine.validateAndPlay(handoffCode, "handoff", 4);
+    expect(r3.ok).toBe(true);
+    expect(r3.valid).toBe(true);
+    expect(evalCount).toBe(1);
+    expect(queryCount).toBe(1);
+    expect(setPatterns).toHaveLength(5);
+    expect(prunedOrbits.at(-1)).toEqual(new Set(["4"]));
+
+    // 4. Invalid code (unknown sound + miniEventBound DoS guard) rejects WITHOUT disrupting active audio!
+    const patternsBefore = setPatterns.length;
+    const postedBefore = posted.length;
+    const badTypo = await engine.validateAndPlay('note("c2").s("sawtoth")', "blend");
+    expect(badTypo.ok).toBe(false);
+    expect(badTypo.valid).toBe(false);
+    expect(badTypo.problems?.[0]).toContain("sawtooth");
+
+    const badDos = await engine.validateAndPlay('s("bd*600")', "cut");
+    expect(badDos.ok).toBe(false);
+    expect(badDos.valid).toBe(false);
+    expect(badDos.problems?.[0]).toContain("cumulative event multiplier");
+
+    expect(setPatterns).toHaveLength(patternsBefore);
+    expect(hushCount).toBe(0);
+    expect(posted).toHaveLength(postedBefore);
+
+    // 5. Standalone validate command still works via handleCommand.
+    await engine.handleCommand({ id: 42, cmd: "validate", code: 'note("c2").s("sawtooth")' });
+    const valReply = posted.find((m) => m.type === "reply" && m.id === 42);
+    expect(valReply?.ok).toBe(true);
+    expect((valReply?.data as { ok: boolean; problems: string[] })?.ok).toBe(true);
+  });
+});
+
+describe("AmbientMixer DSP teardown", () => {
+  function createMockAudioContext() {
+    let bufferStarts = 0;
+    let bufferStops = 0;
+    let oscStarts = 0;
+    let oscStops = 0;
+    let disconnects = 0;
+    let createdNodes = 0;
+
+    const makeParam = () => ({
+      value: 0,
+      setTargetAtTime: vi.fn(),
+    });
+    const makeNode = (extra: Record<string, unknown> = {}) => {
+      createdNodes++;
+      const node = {
+        connect(dest: unknown) {
+          return dest;
+        },
+        disconnect() {
+          disconnects++;
+        },
+        ...extra,
+      };
+      return node;
+    };
+
+    const ctx = {
+      state: "running",
+      sampleRate: 48_000,
+      currentTime: 0,
+      destination: makeNode(),
+      createBuffer(channels: number, frames: number) {
+        const channelData = Array.from({ length: channels }, () => new Float32Array(frames));
+        return { getChannelData: (ch: number) => channelData[ch] };
+      },
+      createBufferSource() {
+        return makeNode({
+          buffer: null,
+          loop: false,
+          start() {
+            bufferStarts++;
+          },
+          stop() {
+            bufferStops++;
+          },
+        });
+      },
+      createGain() {
+        return makeNode({ gain: makeParam() });
+      },
+      createIIRFilter() {
+        return makeNode();
+      },
+      createBiquadFilter() {
+        return makeNode({ type: "lowpass", frequency: makeParam(), Q: makeParam() });
+      },
+      createOscillator() {
+        return makeNode({
+          frequency: makeParam(),
+          start() {
+            oscStarts++;
+          },
+          stop() {
+            oscStops++;
+          },
+        });
+      },
+    } as unknown as AudioContext;
+
+    return {
+      ctx,
+      stats: () => ({ bufferStarts, bufferStops, oscStarts, oscStops, disconnects, createdNodes }),
+    };
+  }
+
+  it("tears down the DSP graph after the 0.4s fade to 0 and cleanly rebuilds when raised again", () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx, stats } = createMockAudioContext();
+      const mixer = new AmbientMixer();
+
+      // Zero sliders never build the graph.
+      mixer.setAudible(true, ctx);
+      expect(mixer.isActive).toBe(false);
+      expect(stats().bufferStarts).toBe(0);
+
+      // Raising any slider builds and starts the DSP graph once.
+      mixer.setLevels({ rain: 0.6 }, ctx);
+      expect(mixer.isActive).toBe(true);
+      expect(stats().bufferStarts).toBe(1);
+      expect(stats().oscStarts).toBe(1);
+
+      // Returning to 0 schedules teardown; raising again mid-fade cancels teardown without rebuilding.
+      mixer.setLevels({ rain: 0 }, ctx);
+      vi.advanceTimersByTime(200);
+      expect(mixer.isActive).toBe(true);
+      mixer.setLevels({ brown: 0.4 }, ctx);
+      vi.advanceTimersByTime(AMBIENT_TEARDOWN_DELAY_MS + 100);
+      expect(mixer.isActive).toBe(true);
+      expect(stats().bufferStarts).toBe(1);
+      expect(stats().bufferStops).toBe(0);
+
+      // Returning all sliders to 0 and waiting past fade tears down and disconnects the entire graph.
+      mixer.setLevels({ brown: 0 }, ctx);
+      vi.advanceTimersByTime(AMBIENT_TEARDOWN_DELAY_MS);
+      expect(mixer.isActive).toBe(false);
+      expect(stats().bufferStops).toBe(1);
+      expect(stats().oscStops).toBe(1);
+      expect(stats().disconnects).toBeGreaterThanOrEqual(10);
+
+      // Raising a slider again cleanly rebuilds the graph.
+      mixer.setLevels({ pink: 0.5 }, ctx);
+      expect(mixer.isActive).toBe(true);
+      expect(stats().bufferStarts).toBe(2);
+      expect(stats().oscStarts).toBe(2);
+
+      // Stopping playback fades out and tears down too.
+      mixer.setAudible(false, ctx);
+      vi.advanceTimersByTime(AMBIENT_TEARDOWN_DELAY_MS);
+      expect(mixer.isActive).toBe(false);
+      expect(stats().bufferStops).toBe(2);
+      expect(stats().oscStops).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

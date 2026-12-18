@@ -8,7 +8,7 @@ use crate::agent::{
     run_turn,
 };
 use crate::control::{ControlServer, socket_path};
-use crate::engine::{AudioEngine, EngineEvent, PlaybackState};
+use crate::engine::{AudioEngine, EngineEvent, PlaybackState, ValidateAndPlayOutcome};
 use crate::model::{DiscoveredModel, ModelLocator};
 use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, run_omarchy_agent_turn};
 use crate::presets::{
@@ -31,6 +31,8 @@ use visualizer::Visualizer;
 
 const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
 const PREFS_SAVE_DEBOUNCE_MS: u64 = 300;
+const SSE_STATUS_COALESCE_MS: u64 = 80;
+const AGENT_SET_LOG_TAIL: usize = 20;
 
 /// Single source of truth for the shortcut overlay and README parity test.
 pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
@@ -88,6 +90,7 @@ struct StudioState {
     recent_titles: Vec<String>,
     agent_history: Vec<Value>,
     agent_running: bool,
+    agent_generation: u64,
     agent_control: Option<Arc<SessionControl>>,
     external_sleep_control: Option<Arc<SessionControl>>,
     control_server: Option<ControlServer>,
@@ -110,6 +113,7 @@ pub struct Studio {
     prefs_writer: Arc<PrefsWriter>,
     prefs_save_timer: RefCell<Option<glib::SourceId>>,
     prefs_dirty: Cell<bool>,
+    sse_status_timer: RefCell<Option<glib::SourceId>>,
     telemetry_visible: Cell<Option<bool>>,
     locator: ModelLocator,
     picker: PortalFilePicker,
@@ -199,11 +203,22 @@ impl ToolExecutor for StudioExecutor {
         transition: TransitionKind,
         cycles: Option<u32>,
     ) -> Result<String, String> {
+        self.play_pattern_with_state(code, title, transition, cycles).map(|(msg, _)| msg)
+    }
+
+    fn play_pattern_with_state(
+        &self,
+        code: &str,
+        title: Option<&str>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+    ) -> Result<(String, Option<Value>), String> {
         let code = code.to_string();
         let title = title.map(str::to_string);
         with_studio_on_main(self.studio_ptr, move |studio, tx| {
             studio.agent_play_pattern(code, title, transition, cycles, tx);
         })
+        .map(|(msg, state)| (msg, Some(state)))
     }
 }
 
@@ -445,6 +460,7 @@ impl Studio {
             prefs_writer,
             prefs_save_timer: RefCell::new(None),
             prefs_dirty: Cell::new(false),
+            sse_status_timer: RefCell::new(None),
             telemetry_visible: Cell::new(None),
             locator,
             picker: PortalFilePicker::new(),
@@ -462,6 +478,7 @@ impl Studio {
                 recent_titles: Vec::new(),
                 agent_history: Vec::new(),
                 agent_running: false,
+                agent_generation: 0,
                 agent_control: None,
                 external_sleep_control: None,
                 control_server: None,
@@ -996,6 +1013,12 @@ impl Studio {
 
     fn cancel_prefs_save_timer(&self) {
         if let Some(id) = self.prefs_save_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn cancel_sse_status_timer(&self) {
+        if let Some(id) = self.sse_status_timer.borrow_mut().take() {
             id.remove();
         }
     }
@@ -1596,6 +1619,7 @@ impl Studio {
         };
         if running && !from_enter && (text.is_empty() || !local_sleeping) {
             self.cancel_agent();
+            self.dj_status_label.set_label(&omui::tr("Cancelled."));
             return;
         }
         if text.is_empty() {
@@ -1607,11 +1631,16 @@ impl Studio {
     }
 
     fn cancel_agent(&self) {
-        let mut st = self.state.borrow_mut();
-        if let Some(ctrl) = st.agent_control.take() {
+        self.cancel_sse_status_timer();
+        let old_control = {
+            let mut st = self.state.borrow_mut();
+            st.agent_generation = st.agent_generation.wrapping_add(1);
+            st.agent_running = false;
+            st.agent_control.take()
+        };
+        if let Some(ctrl) = old_control {
             ctrl.abort();
         }
-        st.agent_running = false;
         self.next_change_btn.set_visible(false);
         self.dj_spinner.set_visible(false);
         self.dj_spinner.stop();
@@ -1687,11 +1716,13 @@ impl Studio {
 
         let control = SessionControl::new();
         let studio_snapshot = self.state_json_for_agent(false);
-        let (history, prior_session_id) = {
+        let (history, prior_session_id, my_gen) = {
             let mut st = self.state.borrow_mut();
+            st.agent_generation = st.agent_generation.wrapping_add(1);
+            let generation = st.agent_generation;
             st.agent_running = true;
             st.agent_control = Some(control.clone());
-            (st.agent_history.clone(), st.default_agent_session_id.clone())
+            (st.agent_history.clone(), st.default_agent_session_id.clone(), generation)
         };
 
         omui::clear(&self.dj_tools_box);
@@ -1775,26 +1806,55 @@ impl Studio {
 
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let mut streamed_text = String::new();
+            let status_coalescer =
+                Rc::new(RefCell::new(SseStatusCoalescer::new(Duration::from_millis(SSE_STATUS_COALESCE_MS))));
+            let mut shown_thinking = false;
             while let Ok((ev, new_session_id)) = rx.recv().await {
                 let Some(s) = weak.upgrade() else { break };
+                if s.state.borrow().agent_generation != my_gen {
+                    break;
+                }
                 if let Some(sid) = new_session_id {
                     s.state.borrow_mut().default_agent_session_id = Some(sid);
                 }
                 match ev {
                     AgentEvent::Status(msg) => {
+                        s.cancel_sse_status_timer();
+                        status_coalescer.borrow_mut().clear_dirty();
                         s.dj_status_label.set_label(&msg);
                     }
                     AgentEvent::ThinkingDelta(delta) => {
-                        if streamed_text.is_empty() && !delta.trim().is_empty() {
+                        if status_coalescer.borrow().is_empty() && !shown_thinking && !delta.trim().is_empty() {
+                            shown_thinking = true;
                             s.dj_status_label.set_label(&omui::tr("Thinking…"));
                         }
                     }
                     AgentEvent::TextDelta(delta) => {
-                        streamed_text.push_str(&delta);
-                        let compact = streamed_text.trim().replace('\n', " ");
-                        if !compact.is_empty() {
-                            s.dj_status_label.set_label(&compact);
+                        let now = Instant::now();
+                        let action = status_coalescer.borrow_mut().push_delta(&delta, now);
+                        match action {
+                            CoalesceAction::Noop => {}
+                            CoalesceAction::FlushNow(text) => {
+                                s.cancel_sse_status_timer();
+                                s.dj_status_label.set_label(&text);
+                            }
+                            CoalesceAction::Schedule(delay) => {
+                                if s.sse_status_timer.borrow().is_none() {
+                                    let weak_timer = weak.clone();
+                                    let coalescer_timer = status_coalescer.clone();
+                                    let id = glib::timeout_add_local_once(delay, move || {
+                                        let Some(s) = weak_timer.upgrade() else { return };
+                                        s.sse_status_timer.borrow_mut().take();
+                                        if s.state.borrow().agent_generation != my_gen {
+                                            return;
+                                        }
+                                        if let Some(text) = coalescer_timer.borrow_mut().take_dirty(Instant::now()) {
+                                            s.dj_status_label.set_label(&text);
+                                        }
+                                    });
+                                    *s.sse_status_timer.borrow_mut() = Some(id);
+                                }
+                            }
                         }
                     }
                     AgentEvent::ToolStart { summary } => {
@@ -1819,13 +1879,18 @@ impl Studio {
                         }
                     }
                     AgentEvent::SleepTick { remaining_secs, bars, note } => {
-                        streamed_text.clear();
+                        s.cancel_sse_status_timer();
+                        status_coalescer.borrow_mut().reset();
+                        shown_thinking = false;
                         s.dj_spinner.stop();
                         s.dj_spinner.set_visible(false);
                         s.next_change_btn.set_visible(true);
                         s.dj_status_label.set_label(&format_sleep_status("Live DJ", remaining_secs, bars, &note));
                     }
                     AgentEvent::SleepDone => {
+                        s.cancel_sse_status_timer();
+                        status_coalescer.borrow_mut().reset();
+                        shown_thinking = false;
                         s.next_change_btn.set_visible(false);
                         s.dj_spinner.set_visible(true);
                         s.dj_spinner.start();
@@ -1835,6 +1900,7 @@ impl Studio {
                         s.state.borrow_mut().agent_history = history;
                     }
                     AgentEvent::ModelUnavailable(reason) => {
+                        s.cancel_sse_status_timer();
                         {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
@@ -1857,6 +1923,7 @@ impl Studio {
                         break;
                     }
                     AgentEvent::Done { reply, model, history } => {
+                        s.cancel_sse_status_timer();
                         {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
@@ -1877,6 +1944,7 @@ impl Studio {
                         break;
                     }
                     AgentEvent::Aborted => {
+                        s.cancel_sse_status_timer();
                         {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
@@ -1890,6 +1958,7 @@ impl Studio {
                         break;
                     }
                     AgentEvent::Error(err) => {
+                        s.cancel_sse_status_timer();
                         {
                             let mut st = s.state.borrow_mut();
                             st.agent_running = false;
@@ -1933,6 +2002,7 @@ impl Studio {
         if clear_manual_edit {
             st.manual_edit_since_last_tool = false;
         }
+        let recent_titles_json = serialize_recent_titles(&st.recent_titles);
 
         json!({
             "playbackState": st.playback.as_str(),
@@ -1952,9 +2022,10 @@ impl Studio {
                 "currentPatternElapsedSeconds": pat_elapsed_f.round() as u64,
                 "currentPatternBars": pat_bars,
                 "transitionsPlayed": st.set_log.len(),
+                "setLogTotal": st.set_log.len(),
                 "setLog": set_log_json,
             },
-            "recentTitles": st.recent_titles,
+            "recentTitles": recent_titles_json,
         })
     }
 
@@ -1964,49 +2035,39 @@ impl Studio {
         title: Option<String>,
         transition: TransitionKind,
         cycles: Option<u32>,
-        tx: async_channel::Sender<Result<String, String>>,
+        tx: async_channel::Sender<Result<(String, Value), String>>,
     ) {
         let weak = Rc::downgrade(self);
-        let code_for_play = code.clone();
-        self.engine.validate(&code, move |val_res| {
+        self.engine.validate_and_play(&code, transition, cycles, move |res| {
             let Some(s) = weak.upgrade() else {
                 let _ = tx.send_blocking(Err("Window closed.".to_string()));
                 return;
             };
-            match val_res {
+            match res {
                 Err(err) => {
-                    let _ = tx.send_blocking(Err(err));
+                    let _ = tx.send_blocking(Err(format!("Playback failed: {err}")));
                 }
-                Ok(problems) if !problems.is_empty() => {
+                Ok(ValidateAndPlayOutcome::Rejected(problems)) => {
                     let msg = format!("Pattern rejected — fix these and call play again:\n- {}", problems.join("\n- "));
                     let _ = tx.send_blocking(Err(msg));
                 }
-                Ok(_) => {
+                Ok(ValidateAndPlayOutcome::Played(conf)) => {
                     let final_title = title.unwrap_or_else(|| s.title_entry.text().to_string());
                     s.title_entry.set_text(&final_title);
-                    s.editor.set_text(&code_for_play);
+                    s.editor.set_text(&conf.active_code);
                     {
                         let mut st = s.state.borrow_mut();
+                        st.playback = conf.playback.clone();
+                        st.active_code = conf.active_code.clone();
                         st.active_title = final_title.clone();
                         st.single_started_at = Some(Instant::now());
                         st.single_evolve_triggered = false;
-                        record_section_started(&mut st, &final_title, &code_for_play, false);
+                        record_section_started(&mut st, &final_title, &conf.active_code, false);
                     }
                     s.refresh_bpm_badge();
-
-                    let weak2 = Rc::downgrade(&s);
-                    let title_reply = final_title.clone();
-                    s.engine.play(&code_for_play, transition, cycles, move |play_res| {
-                        let _ = weak2.upgrade();
-                        match play_res {
-                            Ok(()) => {
-                                let _ = tx.send_blocking(Ok(format!("Playing \"{title_reply}\".")));
-                            }
-                            Err(err) => {
-                                let _ = tx.send_blocking(Err(format!("Playback failed: {err}")));
-                            }
-                        }
-                    });
+                    s.refresh_transport_buttons();
+                    let state = s.state_json_for_agent(false);
+                    let _ = tx.send_blocking(Ok((format!("Playing \"{final_title}\"."), state)));
                 }
             }
         });
@@ -2173,11 +2234,8 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                 req.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let transition = TransitionKind::parse(req.get("transition").and_then(Value::as_str));
             let cycles = parse_optional_positive_u32(&req, "cycles")?;
-            let msg = with_studio_on_main(studio_key, move |studio, tx| {
+            let (msg, state) = with_studio_on_main(studio_key, move |studio, tx| {
                 studio.agent_play_pattern(code, title, transition, cycles, tx);
-            })?;
-            let state = with_studio_on_main(studio_key, |studio, tx| {
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(false)));
             })?;
             Ok(json!({ "message": msg, "state": state }))
         }
@@ -2280,7 +2338,8 @@ fn record_section_started(st: &mut StudioState, title: &str, code: &str, manual_
 }
 
 fn serialize_set_log(set_log: &[PlayedSectionRecord], now: Instant) -> Vec<Value> {
-    set_log
+    let start = set_log.len().saturating_sub(AGENT_SET_LOG_TAIL);
+    set_log[start..]
         .iter()
         .map(|r| {
             let played_s = r.ended_at.unwrap_or(now).saturating_duration_since(r.started_at).as_secs();
@@ -2295,6 +2354,87 @@ fn serialize_set_log(set_log: &[PlayedSectionRecord], now: Instant) -> Vec<Value
             item
         })
         .collect()
+}
+
+fn serialize_recent_titles(recent_titles: &[String]) -> &[String] {
+    let start = recent_titles.len().saturating_sub(AGENT_SET_LOG_TAIL);
+    &recent_titles[start..]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoalesceAction {
+    Noop,
+    FlushNow(String),
+    Schedule(Duration),
+}
+
+/// Coalesces rapid SSE token deltas so `dj_status_label` relayouts at most once per `interval`.
+struct SseStatusCoalescer {
+    interval: Duration,
+    text: String,
+    dirty: bool,
+    last_flush: Option<Instant>,
+}
+
+impl SseStatusCoalescer {
+    fn new(interval: Duration) -> Self {
+        Self { interval, text: String::new(), dirty: false, last_flush: None }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+
+    fn reset(&mut self) {
+        self.text.clear();
+        self.dirty = false;
+        self.last_flush = None;
+    }
+
+    fn push_delta(&mut self, delta: &str, now: Instant) -> CoalesceAction {
+        for ch in delta.chars() {
+            if ch == '\n' || ch == '\r' {
+                if !self.text.is_empty() && !self.text.ends_with(' ') {
+                    self.text.push(' ');
+                }
+            } else if self.text.is_empty() && ch.is_whitespace() {
+                continue;
+            } else {
+                self.text.push(ch);
+            }
+        }
+        let trimmed = self.text.trim_end();
+        if trimmed.is_empty() {
+            return CoalesceAction::Noop;
+        }
+        if let Some(last) = self.last_flush {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < self.interval {
+                self.dirty = true;
+                return CoalesceAction::Schedule(self.interval - elapsed);
+            }
+        }
+        self.dirty = false;
+        self.last_flush = Some(now);
+        CoalesceAction::FlushNow(trimmed.to_string())
+    }
+
+    fn take_dirty(&mut self, now: Instant) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        let trimmed = self.text.trim_end();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.last_flush = Some(now);
+        Some(trimmed.to_string())
+    }
 }
 
 fn parse_optional_positive_u32(req: &Value, field: &str) -> Result<Option<u32>, String> {
@@ -2393,6 +2533,7 @@ mod tests {
             recent_titles: Vec::new(),
             agent_history: Vec::new(),
             agent_running: false,
+            agent_generation: 0,
             agent_control: None,
             external_sleep_control: None,
             control_server: None,
@@ -2426,6 +2567,60 @@ mod tests {
         assert_eq!(serialized[19]["title"], "Section 20");
         assert_eq!(serialized[19]["bpm"], 140);
         assert_eq!(serialized[19]["active"], json!(true));
+
+        // Adding more sections preserves full history in memory while bounding prompt serialization to last 20.
+        for i in 21..=35 {
+            let title = format!("Section {i}");
+            let code = format!("s(\"bd*4\").cpm({}/4)", 120 + i);
+            record_section_started(&mut st, &title, &code, false);
+        }
+        assert_eq!(st.set_log.len(), 35, "full set_log must stay in memory");
+        assert_eq!(st.recent_titles.len(), 35, "full recent_titles must stay in memory");
+
+        let bounded_log = serialize_set_log(&st.set_log, Instant::now());
+        assert_eq!(bounded_log.len(), AGENT_SET_LOG_TAIL);
+        assert_eq!(bounded_log[0]["title"], "Section 16");
+        assert_eq!(bounded_log[AGENT_SET_LOG_TAIL - 1]["title"], "Section 35");
+        assert_eq!(bounded_log[AGENT_SET_LOG_TAIL - 1]["active"], json!(true));
+
+        let bounded_titles = serialize_recent_titles(&st.recent_titles);
+        assert_eq!(bounded_titles.len(), AGENT_SET_LOG_TAIL);
+        assert_eq!(bounded_titles.first().map(String::as_str), Some("Section 16"));
+        assert_eq!(bounded_titles.last().map(String::as_str), Some("Section 35"));
+    }
+
+    #[test]
+    fn sse_status_coalescer_batches_rapid_token_deltas_and_flushes_cleanly() {
+        let mut c = SseStatusCoalescer::new(Duration::from_millis(80));
+        let t0 = Instant::now();
+
+        // Leading whitespace is ignored until visible text arrives.
+        assert_eq!(c.push_delta("  \n ", t0), CoalesceAction::Noop);
+        assert!(c.is_empty());
+
+        // First visible token flushes immediately with zero latency.
+        assert_eq!(c.push_delta("Dropping", t0), CoalesceAction::FlushNow("Dropping".to_string()));
+
+        // Rapid deltas within the 80 ms coalesce window schedule instead of relayouting every token.
+        let t1 = t0 + Duration::from_millis(10);
+        assert_eq!(c.push_delta(" acid\n", t1), CoalesceAction::Schedule(Duration::from_millis(70)));
+        let t2 = t0 + Duration::from_millis(25);
+        assert_eq!(c.push_delta("303 bass.", t2), CoalesceAction::Schedule(Duration::from_millis(55)));
+
+        // Coalesced timer flush delivers the combined single-line text once.
+        let t3 = t0 + Duration::from_millis(80);
+        assert_eq!(c.take_dirty(t3), Some("Dropping acid 303 bass.".to_string()));
+        assert_eq!(c.take_dirty(t3), None);
+
+        // Clearing dirty or resetting prevents stale deferred flushes.
+        assert_eq!(
+            c.push_delta(" extra", t3 + Duration::from_millis(10)),
+            CoalesceAction::Schedule(Duration::from_millis(70))
+        );
+        c.clear_dirty();
+        assert_eq!(c.take_dirty(t3 + Duration::from_millis(90)), None);
+        c.reset();
+        assert!(c.is_empty());
     }
 
     #[test]

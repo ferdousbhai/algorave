@@ -3,17 +3,20 @@
 //! musical hold), Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline
 //! `<think>` splitting, sliding-window context trimming, and deterministic tool_call replay.
 
-use crate::model::{DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, llm_http_agent, read_bounded_utf8};
+use crate::model::{
+    DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, new_cancelable_llm_agent, read_bounded_utf8,
+};
 use crate::skills::SYSTEM_PROMPT;
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_ROUNDS_WITHOUT_SLEEP: usize = 10;
-const ROUND_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_ERROR_BODY: usize = 16 * 1024;
 pub const DEFAULT_SLEEP_BARS: u32 = 16;
 
@@ -42,6 +45,7 @@ impl WakeReason {
 struct ControlInner {
     wake_reason: Option<WakeReason>,
     steer_message: Option<String>,
+    stream_agent: Option<ureq::Agent>,
 }
 
 /// Shared synchronization handle for an active live DJ session (local model OR external CLI `sleep`).
@@ -75,19 +79,34 @@ impl SessionControl {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.abort.load(Ordering::Relaxed)
+        self.abort.load(Ordering::Acquire)
     }
 
     pub fn is_sleeping(&self) -> bool {
         self.sleeping.load(Ordering::Relaxed)
     }
 
-    pub fn abort(&self) {
-        self.abort.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = self.inner.lock() {
-            g.wake_reason = Some(WakeReason::Stopped);
+    pub(crate) fn stream_agent(&self) -> Option<ureq::Agent> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.abort.load(Ordering::Acquire) {
+            return None;
         }
+        Some(g.stream_agent.get_or_insert_with(new_cancelable_llm_agent).clone())
+    }
+
+    pub fn abort(&self) {
+        self.abort.store(true, Ordering::Release);
+        let agent = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.wake_reason = Some(WakeReason::Stopped);
+            g.stream_agent.take()
+        };
         self.cvar.notify_all();
+        if let Some(agent) = agent {
+            // Directly shuts down active HTTP and rustls HTTPS sockets via
+            // TcpStream::shutdown(Shutdown::Both) and refuses further connects.
+            agent.shutdown();
+        }
     }
 
     pub fn wake(&self, reason: WakeReason) {
@@ -267,6 +286,17 @@ pub trait ToolExecutor: Send + Sync {
         transition: TransitionKind,
         cycles: Option<u32>,
     ) -> Result<String, String>;
+
+    /// Atomic play + post-play state snapshot so live callers avoid an extra main-thread hop.
+    fn play_pattern_with_state(
+        &self,
+        code: &str,
+        title: Option<&str>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+    ) -> Result<(String, Option<Value>), String> {
+        self.play_pattern(code, title, transition, cycles).map(|msg| (msg, None))
+    }
 }
 
 /// Single minimalist tool declared to the local model.
@@ -459,6 +489,7 @@ fn run_loop(
         let rounds_left = MAX_ROUNDS_WITHOUT_SLEEP.saturating_sub(rounds_since_sleep);
         let total = parsed_calls.len();
         let mut paused_auto_evolve = false;
+        let mut should_sync_history = false;
 
         for (idx, (call, args, parse_err)) in parsed_calls.into_iter().enumerate() {
             if control.is_aborted() {
@@ -501,11 +532,14 @@ fn run_loop(
                 "content": output,
             }));
             if (call.name == "play" && ok) || slept {
-                on_event(AgentEvent::HistoryUpdate(history.clone()));
+                should_sync_history = true;
             }
             if paused_auto_evolve {
                 return Ok(("Auto-Evolve paused — holding the current pattern.".to_string(), history));
             }
+        }
+        if should_sync_history {
+            on_event(AgentEvent::HistoryUpdate(history.clone()));
         }
     }
 }
@@ -557,29 +591,32 @@ fn execute_play_tool(
     };
     let note = args.get("note").and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
 
-    let played_msg = if let Some(src) = code {
-        match executor.play_pattern(src, title, transition, cycles) {
-            Ok(msg) => Some(msg),
+    let (played_msg, played_state) = if let Some(src) = code {
+        match executor.play_pattern_with_state(src, title, transition, cycles) {
+            Ok((msg, state)) => (Some(msg), state),
             Err(err) => return PlayOutcome::error(err),
         }
     } else {
-        None
+        (None, None)
     };
 
-    let pre_state = match executor.state_snapshot(false) {
-        Ok(s) => s,
-        Err(err) => {
-            if let Some(msg) = played_msg {
-                return PlayOutcome::Completed {
-                    ok: true,
-                    output: msg.clone(),
-                    summary: msg,
-                    slept: false,
-                    stop_session: false,
-                };
+    let pre_state = match played_state {
+        Some(s) => s,
+        None => match executor.state_snapshot(false) {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(msg) = played_msg {
+                    return PlayOutcome::Completed {
+                        ok: true,
+                        output: msg.clone(),
+                        summary: msg,
+                        slept: false,
+                        stop_session: false,
+                    };
+                }
+                return PlayOutcome::error(err);
             }
-            return PlayOutcome::error(err);
-        }
+        },
     };
 
     // Hold-only call (no `code`) requires active playback and a positive hold duration.
@@ -659,7 +696,7 @@ fn execute_play_tool(
         WakeReason::AutoEvolveDisabled => "Auto-Evolve paused".to_string(),
         WakeReason::Stopped => "Stopped".to_string(),
     };
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+    let text = payload.to_string();
     PlayOutcome::Completed { ok: true, output: text, summary, slept: true, stop_session }
 }
 
@@ -708,7 +745,16 @@ fn stamp_prompt_with_state(user_prompt: &str, executor: &dyn ToolExecutor) -> St
             })
             .collect();
         if !items.is_empty() {
-            out.push_str(&format!("\nRecent set: {}", items.join(" -> ")));
+            let total = clock
+                .and_then(|c| c.get("setLogTotal").or_else(|| c.get("transitionsPlayed")))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(items.len());
+            if total > items.len() {
+                out.push_str(&format!("\nRecent set (last {} of {total}): {}", items.len(), items.join(" -> ")));
+            } else {
+                out.push_str(&format!("\nRecent set: {}", items.join(" -> ")));
+            }
         }
     }
 
@@ -762,6 +808,50 @@ enum RoundErr {
     Other(String),
 }
 
+struct WireMessages<'a>(&'a [Value]);
+
+impl Serialize for WireMessages<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct SystemMsg<'a> {
+            role: &'static str,
+            content: &'a str,
+        }
+        let mut seq = serializer.serialize_seq(Some(self.0.len() + 1))?;
+        seq.serialize_element(&SystemMsg { role: "system", content: SYSTEM_PROMPT })?;
+        for msg in self.0 {
+            seq.serialize_element(msg)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
+struct ReasoningKwargs<'a> {
+    reasoning_effort: &'a str,
+}
+
+#[derive(Serialize)]
+struct ChatCompletionPayload<'a> {
+    model: &'a str,
+    messages: WireMessages<'a>,
+    tools: &'a Value,
+    tool_choice: &'static str,
+    temperature: f32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<ReasoningKwargs<'a>>,
+}
+
 fn stream_round(
     model: &DiscoveredModel,
     messages: &[Value],
@@ -771,9 +861,9 @@ fn stream_round(
     control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<RoundReply, RoundErr> {
-    if control.is_aborted() {
+    let Some(agent) = control.stream_agent() else {
         return Err(RoundErr::Aborted);
-    }
+    };
 
     let endpoint = if model.url.ends_with("/chat/completions") {
         model.url.clone()
@@ -781,35 +871,21 @@ fn stream_round(
         format!("{}/chat/completions", model.url.trim_end_matches('/'))
     };
 
-    let mut wire_messages = Vec::with_capacity(messages.len() + 1);
-    wire_messages.push(json!({ "role": "system", "content": SYSTEM_PROMPT }));
-    wire_messages.extend(messages.iter().cloned());
-
-    let mut payload = json!({
-        "model": model.model_id,
-        "messages": wire_messages,
-        "tools": tools,
-        "tool_choice": "auto",
-        "temperature": 0.7,
-        "stream": true,
-    });
-    if include_stream_options {
-        payload["stream_options"] = json!({ "include_usage": true });
-    }
-    if let Some(effort) = reasoning_effort {
-        payload["reasoning_effort"] = json!(effort);
-        payload["chat_template_kwargs"] = json!({ "reasoning_effort": effort });
-    }
+    let payload = ChatCompletionPayload {
+        model: &model.model_id,
+        messages: WireMessages(messages),
+        tools,
+        tool_choice: "auto",
+        temperature: 0.7,
+        stream: true,
+        stream_options: include_stream_options.then_some(StreamOptions { include_usage: true }),
+        reasoning_effort,
+        chat_template_kwargs: reasoning_effort.map(|effort| ReasoningKwargs { reasoning_effort: effort }),
+    };
 
     let encoded = serde_json::to_vec(&payload).map_err(|e| RoundErr::Other(e.to_string()))?;
-    let mut req = llm_http_agent()
-        .post(&endpoint)
-        .config()
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(ROUND_TIMEOUT))
-        .build()
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
+    let mut req =
+        agent.post(&endpoint).header("Content-Type", "application/json").header("Accept", "text/event-stream");
     if let Some(key) = model.api_key.as_deref() {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
@@ -821,11 +897,17 @@ fn stream_round(
             RoundErr::Other(format!("Could not reach local model at {endpoint}: {e}"))
         }
     })?;
+    if control.is_aborted() {
+        return Err(RoundErr::Aborted);
+    }
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         let mut body = String::new();
         let _ = resp.body_mut().as_reader().take(MAX_ERROR_BODY as u64).read_to_string(&mut body);
+        if control.is_aborted() {
+            return Err(RoundErr::Aborted);
+        }
         let lower = body.to_ascii_lowercase();
         if status == 400 && (lower.contains("reasoning_effort") || lower.contains("chat_template_kwargs")) {
             return Err(RoundErr::UnsupportedReasoningEffort);
@@ -840,7 +922,10 @@ fn stream_round(
 
     if !ctype.contains("text/event-stream") {
         let raw = read_bounded_utf8(resp.body_mut().as_reader(), MAX_CHAT_RESPONSE_BYTES, "chat completion response")
-            .map_err(RoundErr::Other)?;
+            .map_err(|e| if control.is_aborted() { RoundErr::Aborted } else { RoundErr::Other(e) })?;
+        if control.is_aborted() {
+            return Err(RoundErr::Aborted);
+        }
         return parse_plain_json_reply(&raw, on_event);
     }
 
@@ -862,6 +947,10 @@ fn stream_round(
                 RoundErr::Other(format!("Local model stream interrupted: {e}"))
             }
         })?;
+        // Socket shutdown(Shutdown::Both) can wake read_line with Ok(0) EOF; check abort before treating as end-of-stream.
+        if control.is_aborted() {
+            return Err(RoundErr::Aborted);
+        }
         if read == 0 {
             break;
         }
@@ -928,6 +1017,10 @@ fn stream_round(
                 }
             }
         }
+    }
+
+    if control.is_aborted() {
+        return Err(RoundErr::Aborted);
     }
 
     for (is_think, tail) in splitter.finish() {
@@ -1050,14 +1143,35 @@ fn summarize_tool_output(content: &str) -> String {
     format!("{COMPACTED_TOOL_PREFIX} {}]", short_line(summary))
 }
 
-/// Compacts long live DJ sessions only when total serialized history exceeds the model's context `budget`:
+struct CountingWriter(usize);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Measures the exact compact JSON byte length of `val` without allocating a `String`.
+fn json_serialized_len(val: &Value) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut counter, val);
+    counter.0
+}
+
+/// Compacts long live DJ sessions in O(N) time only when total serialized history exceeds `budget`:
 /// 1. Summarizes older `play` wake payloads oldest-first (preserving `played`/`held`, `bars`, `wokenBy`,
 ///    and `userMessage`) while keeping the latest turn intact.
 /// 2. If still over `budget`, drops oldest complete assistant/tool exchanges, always keeping the
 ///    initial user vibe and the newest exchanges intact.
 fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
-    let total_chars = |msgs: &[Value]| -> usize { msgs.iter().map(|m| m.to_string().len()).sum() };
-    if total_chars(history) <= budget {
+    let mut lengths: Vec<usize> = history.iter().map(json_serialized_len).collect();
+    let mut total: usize = lengths.iter().sum();
+    if total <= budget {
         return;
     }
 
@@ -1072,7 +1186,10 @@ fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
                 let compact = summarize_tool_output(content);
                 if compact.len() < content.len() {
                     history[idx]["content"] = json!(compact);
-                    if total_chars(history) <= budget {
+                    let new_len = json_serialized_len(&history[idx]);
+                    total = total.saturating_sub(lengths[idx]) + new_len;
+                    lengths[idx] = new_len;
+                    if total <= budget {
                         return;
                     }
                 }
@@ -1080,22 +1197,58 @@ fn compact_session_history(history: &mut Vec<Value>, budget: usize) {
         }
     }
 
-    while history.len() > 4 && total_chars(history) > budget {
-        if let Some(next_user) = history.iter().skip(1).position(|m| m["role"] == "user") {
-            history.drain(..next_user + 1);
-        } else if history[1]["role"] == "assistant" {
-            let mut end = 2;
-            while end < history.len() && history[end]["role"] == "tool" {
+    if history.len() <= 4 || total <= budget {
+        return;
+    }
+
+    // Track dropped prefix (`0..head`) and post-head exchanges (`(head + 1)..keep_from`)
+    // monotonically in O(N), then perform at most two Vec::drain operations.
+    let len = history.len();
+    let mut head = 0usize;
+    let mut next_user_scan = 1usize;
+
+    while len - head > 4 && total > budget {
+        if next_user_scan <= head {
+            next_user_scan = head + 1;
+        }
+        while next_user_scan < len && history[next_user_scan]["role"] != "user" {
+            next_user_scan += 1;
+        }
+        if next_user_scan < len {
+            let dropped: usize = lengths[head..next_user_scan].iter().sum();
+            total = total.saturating_sub(dropped);
+            head = next_user_scan;
+            next_user_scan += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut keep_from = head + 1;
+    while 1 + (len - keep_from) > 4 && total > budget {
+        if history[keep_from]["role"] == "assistant" {
+            let mut end = keep_from + 1;
+            while end < len && history[end]["role"] == "tool" {
                 end += 1;
             }
-            if end < history.len() {
-                history.drain(1..end);
+            if end < len {
+                let dropped: usize = lengths[keep_from..end].iter().sum();
+                total = total.saturating_sub(dropped);
+                keep_from = end;
             } else {
                 break;
             }
         } else {
-            history.remove(1);
+            total = total.saturating_sub(lengths[keep_from]);
+            keep_from += 1;
         }
+    }
+
+    if keep_from > head + 1 {
+        history.drain((head + 1)..keep_from);
+    }
+    if head > 0 {
+        history.drain(..head);
     }
 }
 
@@ -1369,7 +1522,9 @@ mod tests {
         match out {
             PlayOutcome::Completed { ok, slept, output, .. } => {
                 assert!(ok && slept);
-                assert!(output.contains("\"held\": true"));
+                assert!(!output.contains('\n'), "tool wake output should be compact JSON: {output}");
+                let parsed: Value = serde_json::from_str(&output).expect("valid compact JSON");
+                assert_eq!(parsed["held"], json!(true));
                 assert!(studio.played.lock().unwrap().is_empty());
             }
             PlayOutcome::Aborted => panic!("unexpected abort"),
@@ -1389,6 +1544,46 @@ mod tests {
         assert!(stamped.contains("manually edited"));
         // Flag was consumed once stamped into the prompt.
         assert!(!studio.manual_edit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn stamp_prompt_reports_bounded_set_log_tail_with_total_count() {
+        struct TailStudio;
+        impl ToolExecutor for TailStudio {
+            fn state_snapshot(&self, _clear_manual_edit: bool) -> Result<Value, String> {
+                let tail: Vec<Value> = (16..=35)
+                    .map(|i| json!({ "title": format!("Section {i}"), "bpm": 130, "playedSeconds": 30 }))
+                    .collect();
+                Ok(json!({
+                    "playbackState": "playing",
+                    "title": "Section 35",
+                    "bpm": 130,
+                    "activeCode": "s(\"bd*4\").cpm(130/4)",
+                    "autoEvolve": true,
+                    "manualEditSinceLastTool": false,
+                    "clock": {
+                        "beatsPerBar": 4,
+                        "sessionElapsedSeconds": 1050,
+                        "currentPatternBars": 16.0,
+                        "transitionsPlayed": 35,
+                        "setLogTotal": 35,
+                        "setLog": tail,
+                    }
+                }))
+            }
+            fn play_pattern(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: TransitionKind,
+                _: Option<u32>,
+            ) -> Result<String, String> {
+                Ok("ok".to_string())
+            }
+        }
+        let stamped = stamp_prompt_with_state("Keep building", &TailStudio);
+        assert!(stamped.contains("Recent set (last 20 of 35): Section 16"), "got: {stamped}");
+        assert!(stamped.contains("Section 35 (130 BPM, 30s)"));
     }
 
     #[test]
@@ -1443,6 +1638,270 @@ mod tests {
         assert!(c1_content.contains("Playing \"Opening\"."), "missing played summary: {c1_content}");
         assert!(c1_content.contains("user_steer"), "missing wokenBy summary: {c1_content}");
         assert!(c1_content.contains("bring in acid 303 bass"), "missing userMessage: {c1_content}");
+    }
+
+    #[test]
+    fn compact_session_history_runs_linearly_on_large_sessions_and_handles_multi_user_turns() {
+        let mut history = Vec::with_capacity(2_005);
+        history.push(json!({ "role": "user", "content": "Opening warehouse set" }));
+        for i in 0..1_000 {
+            let call_id = format!("c{i}");
+            history.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{ "id": call_id, "type": "function", "function": { "name": "play", "arguments": "{}" } }]
+            }));
+            history.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": json!({
+                    "played": format!("Playing \"Section {i}\"."),
+                    "bars": 16,
+                    "wokenBy": "elapsed",
+                    "state": { "activeCode": "x".repeat(400) }
+                }).to_string()
+            }));
+        }
+
+        let start = Instant::now();
+        compact_session_history(&mut history, 10_000);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(500), "O(N) compaction took too long: {elapsed:?}");
+
+        assert_eq!(history[0]["content"], "Opening warehouse set");
+        let serialized_len: usize = history.iter().map(json_serialized_len).sum();
+        assert!(serialized_len <= 10_000, "compacted history exceeded budget: {serialized_len}");
+        assert!(history.len() >= 3);
+
+        // Multi-user-turn dropping advances past earlier user prompts while preserving at least 4 messages.
+        let mut multi = vec![
+            json!({ "role": "user", "content": "vibe 1 ".repeat(60) }),
+            json!({ "role": "assistant", "content": "ok 1 ".repeat(60) }),
+            json!({ "role": "user", "content": "vibe 2 ".repeat(60) }),
+            json!({ "role": "assistant", "content": "ok 2 ".repeat(60) }),
+            json!({ "role": "user", "content": "vibe 3" }),
+            json!({ "role": "assistant", "content": "ok 3" }),
+            json!({ "role": "user", "content": "vibe 4" }),
+            json!({ "role": "assistant", "content": "ok 4" }),
+        ];
+        compact_session_history(&mut multi, 300);
+        assert_eq!(multi[0]["content"], "vibe 3");
+        assert_eq!(multi.len(), 4);
+    }
+
+    #[test]
+    fn abort_immediately_shuts_down_stalled_prefill_and_releases_model_hold() {
+        use std::fs::{self, OpenOptions};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                // Read POST request headers, then stall indefinitely (simulating slow prefill).
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = connected_tx.send(());
+                // Hold the socket open until the client shuts it down or test finishes.
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        // Set up an active OmarchyLocal model so run_turn acquires a real flock(LOCK_SH) ModelHold.
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().join(".local/state/omarchy/agent-local");
+        let cfg_dir = dir.path().join(".config/omarchy/agent-local");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(
+            state_dir.join("status.json"),
+            json!({
+                "models": {
+                    "qwen3.5-9b": {
+                        "kind": "text",
+                        "name": "Qwen 3.5",
+                        "ctx": 32768,
+                        "endpoint": format!("http://{addr}/v1"),
+                        "unit": "active"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hold_path = state_dir.join("holds/qwen3.5-9b");
+
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string());
+        let studio = Arc::new(FakeStudio::new(false, false));
+        let control = SessionControl::with_sleep_scale(0.01);
+        let control_worker = control.clone();
+        let studio_worker = studio.clone();
+
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            run_turn(&loc, Vec::new(), "Play techno", studio_worker.as_ref(), &control_worker, &mut |ev| {
+                events.push(ev);
+            });
+            events
+        });
+
+        connected_rx.recv_timeout(Duration::from_secs(3)).expect("client should connect and send prefill request");
+
+        // While the request is stalled mid-prefill, ModelHold must hold LOCK_SH (blocking LOCK_EX).
+        let probe = OpenOptions::new().create(true).append(true).open(&hold_path).unwrap();
+        assert!(
+            matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "ModelHold should pin LOCK_SH while request is in flight"
+        );
+
+        let abort_start = Instant::now();
+        control.abort();
+        let events = worker.join().expect("worker thread should exit cleanly");
+        let abort_elapsed = abort_start.elapsed();
+
+        let _ = done_tx.send(());
+        server_thread.join().unwrap();
+
+        assert!(
+            abort_elapsed < Duration::from_millis(500),
+            "abort should immediately interrupt stalled prefill socket (took {abort_elapsed:?})"
+        );
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Aborted)), "expected Aborted event, got {events:?}");
+
+        // ModelHold must be dropped immediately on abort, releasing LOCK_SH.
+        probe.try_lock().expect("ModelHold LOCK_SH should be released immediately after abort");
+    }
+
+    #[test]
+    fn abort_immediately_shuts_down_stalled_mid_sse_stream_without_returning_done() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server_thread = std::thread::spawn(move || {
+            // 1. /v1/models discovery
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = json!({ "data": [{ "id": "mock-sse", "meta": { "n_ctx": 32768 } }] }).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            // 2. /v1/chat/completions: emit one SSE delta, then stall mid-stream.
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let first_event = "data: {\"choices\":[{\"delta\":{\"content\":\"Starting groove now\"}}]}\n\n";
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(first_event.as_bytes());
+                let _ = stream.flush();
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
+            .with_explicit_url(format!("http://{addr}"));
+        let studio = Arc::new(FakeStudio::new(false, false));
+        let control = SessionControl::with_sleep_scale(0.01);
+        let control_worker = control.clone();
+        let studio_worker = studio.clone();
+        let (delta_tx, delta_rx) = mpsc::channel::<String>();
+
+        let worker = std::thread::spawn(move || {
+            let mut events = Vec::new();
+            run_turn(&loc, Vec::new(), "Start dub techno", studio_worker.as_ref(), &control_worker, &mut |ev| {
+                if let AgentEvent::TextDelta(t) = &ev {
+                    let _ = delta_tx.send(t.clone());
+                }
+                events.push(ev);
+            });
+            events
+        });
+
+        let first = delta_rx.recv_timeout(Duration::from_secs(3)).expect("should receive first SSE token delta");
+        assert!(first.starts_with("Starting"), "unexpected first delta: {first:?}");
+
+        let abort_start = Instant::now();
+        control.abort();
+        let events = worker.join().expect("worker should exit cleanly");
+        let abort_elapsed = abort_start.elapsed();
+
+        let _ = done_tx.send(());
+        server_thread.join().unwrap();
+
+        assert!(
+            abort_elapsed < Duration::from_millis(500),
+            "abort should interrupt stalled SSE read_line immediately (took {abort_elapsed:?})"
+        );
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Aborted)), "expected Aborted, got {events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Done { .. })), "must not treat shutdown EOF as Done");
+    }
+
+    #[test]
+    fn abort_immediately_shuts_down_stalled_https_tls_handshake() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected_tx, connected_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let server_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                // Read TLS ClientHello bytes, then stall before ServerHello.
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = connected_tx.send(());
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        let model = DiscoveredModel {
+            url: format!("https://{addr}/v1"),
+            api_key: None,
+            model_id: "paired-tls".to_string(),
+            display_name: "Paired TLS".to_string(),
+            context: 32_768,
+            source: crate::model::ModelSource::OmarchyPaired { recipe: "host/paired".to_string() },
+        };
+        let tools = dj_tools();
+        let messages = vec![json!({ "role": "user", "content": "Play house" })];
+        let control = SessionControl::with_sleep_scale(0.01);
+        let control_worker = control.clone();
+
+        let worker = std::thread::spawn(move || {
+            stream_round(&model, &messages, &tools, true, None, &control_worker, &mut |_| {})
+        });
+
+        connected_rx.recv_timeout(Duration::from_secs(3)).expect("TLS client should connect");
+        let abort_start = Instant::now();
+        control.abort();
+        let res = worker.join().expect("worker thread should exit");
+        let abort_elapsed = abort_start.elapsed();
+
+        let _ = done_tx.send(());
+        server_thread.join().unwrap();
+
+        assert!(
+            abort_elapsed < Duration::from_millis(500),
+            "abort should interrupt stalled HTTPS/TLS handshake immediately (took {abort_elapsed:?})"
+        );
+        assert!(matches!(res, Err(RoundErr::Aborted)));
     }
 
     #[test]

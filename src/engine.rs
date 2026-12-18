@@ -71,6 +71,20 @@ pub enum EngineEvent {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayConfirmation {
+    pub playback: PlaybackState,
+    pub active_code: String,
+    pub cycle: f64,
+    pub cps: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ValidateAndPlayOutcome {
+    Played(PlayConfirmation),
+    Rejected(Vec<String>),
+}
+
 type ReplyCb = Box<dyn FnOnce(Result<Value, String>)>;
 type EventCb = Rc<dyn Fn(EngineEvent)>;
 
@@ -82,6 +96,7 @@ pub struct AudioEngine {
     pending: Rc<RefCell<HashMap<u64, ReplyCb>>>,
     on_event: EventCb,
     state: Rc<RefCell<EngineSnapshot>>,
+    ready: Rc<Cell<bool>>,
 }
 
 struct EngineSnapshot {
@@ -225,11 +240,13 @@ impl AudioEngine {
             cycle: 0.0,
             cps: 0.5,
         }));
+        let ready = Rc::new(Cell::new(false));
 
         if use_silent_fake() {
             let dummy = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             dummy.set_size_request(0, 0);
             dummy.set_visible(false);
+            let ready_init = ready.clone();
             let engine = Rc::new(Self {
                 host_widget: dummy.upcast(),
                 mode: EngineMode::SilentFake,
@@ -237,8 +254,10 @@ impl AudioEngine {
                 pending,
                 on_event: on_event.clone(),
                 state,
+                ready,
             });
             glib::idle_add_local_once(move || {
+                ready_init.set(true);
                 on_event(EngineEvent::Ready);
             });
             return engine;
@@ -286,14 +305,44 @@ impl AudioEngine {
         let pending_rx = pending.clone();
         let on_event_rx = on_event.clone();
         let state_rx = state.clone();
+        let ready_rx = ready.clone();
+        let rapid_crashes = Rc::new(Cell::new(0u32));
+        let rapid_crashes_rx = rapid_crashes.clone();
         manager.register_script_message_handler("algorave", None);
         manager.connect_script_message_received(Some("algorave"), move |_mgr, value| {
             let raw = value.to_str();
             let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
                 return;
             };
-            handle_js_message(parsed, &pending_rx, &state_rx, &on_event_rx);
+            handle_js_message(parsed, &pending_rx, &state_rx, &ready_rx, &rapid_crashes_rx, &on_event_rx);
         });
+
+        // Recover cleanly if the WebKit WebProcess crashes or hits memory limits: fail all
+        // pending callbacks instead of wedging callers, reset ready/playback state, and reload.
+        {
+            let pending_term = pending.clone();
+            let state_term = state.clone();
+            let ready_term = ready.clone();
+            let on_event_term = on_event.clone();
+            let rapid_crashes_term = rapid_crashes.clone();
+            view.connect_web_process_terminated(move |wv, reason| {
+                handle_web_process_terminated(reason, &pending_term, &state_term, &ready_term, &on_event_term);
+                let count = rapid_crashes_term.get().saturating_add(1);
+                rapid_crashes_term.set(count);
+                let weak_view = wv.downgrade();
+                let reload = move || {
+                    if let Some(v) = weak_view.upgrade() {
+                        v.load_uri(&format!("{ORIGIN}/index.html"));
+                    }
+                };
+                if count == 1 {
+                    glib::idle_add_local_once(reload);
+                } else {
+                    let delay_ms = u64::from(count.min(6)) * 500;
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), reload);
+                }
+            });
+        }
 
         view.load_uri(&format!("{ORIGIN}/index.html"));
 
@@ -304,6 +353,7 @@ impl AudioEngine {
             pending,
             on_event,
             state,
+            ready,
         })
     }
 
@@ -328,6 +378,63 @@ impl AudioEngine {
                             cb(Ok(problems));
                         }
                     }
+                    Err(e) => cb(Err(e)),
+                });
+            }
+        }
+    }
+
+    pub fn validate_and_play(
+        &self,
+        code: &str,
+        style: TransitionKind,
+        cycles: Option<u32>,
+        cb: impl FnOnce(Result<ValidateAndPlayOutcome, String>) + 'static,
+    ) {
+        match &self.mode {
+            EngineMode::SilentFake => {
+                let problems = fake_validate_pattern(code);
+                if !problems.is_empty() {
+                    // Reject without disturbing active playback state.
+                    cb(Ok(ValidateAndPlayOutcome::Rejected(problems)));
+                    return;
+                }
+                let conf = {
+                    let mut snap = self.state.borrow_mut();
+                    snap.playback = PlaybackState::Playing;
+                    snap.active_code = code.to_string();
+                    snap.cycle += 1.0;
+                    PlayConfirmation {
+                        playback: snap.playback.clone(),
+                        active_code: snap.active_code.clone(),
+                        cycle: snap.cycle,
+                        cps: snap.cps,
+                    }
+                };
+                (self.on_event)(EngineEvent::State {
+                    playback: conf.playback.clone(),
+                    active_code: conf.active_code.clone(),
+                    error: None,
+                    cycle: conf.cycle,
+                });
+                for step in [0.0, 0.2, 0.4] {
+                    (self.on_event)(EngineEvent::Frame(deterministic_qa_frame(conf.cycle + step)));
+                }
+                cb(Ok(ValidateAndPlayOutcome::Played(conf)));
+            }
+            EngineMode::WebKit { .. } => {
+                let mut payload = json!({
+                    "cmd": "validate_and_play",
+                    "code": code,
+                    "style": style.as_str(),
+                });
+                if let Some(c) = cycles {
+                    payload["cycles"] = json!(c);
+                }
+                let state = self.state.clone();
+                let fallback_code = code.to_string();
+                self.send_cmd(payload, move |reply| match reply {
+                    Ok(val) => cb(Ok(parse_validate_and_play_reply(&val, &fallback_code, &state))),
                     Err(e) => cb(Err(e)),
                 });
             }
@@ -415,7 +522,7 @@ impl AudioEngine {
     }
 
     pub fn set_ambient(&self, rain: f64, brown: f64, pink: f64, white: f64) {
-        if matches!(self.mode, EngineMode::WebKit { .. }) {
+        if matches!(self.mode, EngineMode::WebKit { .. }) && self.ready.get() {
             self.send_cmd(
                 json!({
                     "cmd": "set_ambient",
@@ -427,13 +534,13 @@ impl AudioEngine {
     }
 
     pub fn set_master_gain(&self, gain: f64) {
-        if matches!(self.mode, EngineMode::WebKit { .. }) {
+        if matches!(self.mode, EngineMode::WebKit { .. }) && self.ready.get() {
             self.send_cmd(json!({ "cmd": "set_master_gain", "gain": gain }), |_| {});
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
-        if matches!(self.mode, EngineMode::WebKit { .. }) {
+        if matches!(self.mode, EngineMode::WebKit { .. }) && self.ready.get() {
             self.send_cmd(json!({ "cmd": "set_visible", "visible": visible }), |_| {});
         }
     }
@@ -448,12 +555,18 @@ impl AudioEngine {
         payload["id"] = json!(id);
         self.pending.borrow_mut().insert(id, Box::new(cb));
 
-        let serialized = payload.to_string();
-        let js_arg = serde_json::to_string(&serialized).unwrap_or_else(|_| "\"{}\"".to_string());
-        let script = format!("window.__algorave && window.__algorave.command({js_arg});");
+        let js_obj = encode_js_object_literal(&payload);
+        let script = format!("Boolean(window.__algorave && (window.__algorave.command({js_obj}), true))");
         let pending_err = self.pending.clone();
-        view.evaluate_javascript(&script, None, None, gio::Cancellable::NONE, move |res| {
-            if let Err(err) = res {
+        view.evaluate_javascript(&script, None, None, gio::Cancellable::NONE, move |res| match res {
+            Ok(val) if val.to_boolean() => {}
+            Ok(_) => {
+                let cb = pending_err.borrow_mut().remove(&id);
+                if let Some(cb) = cb {
+                    cb(Err("Audio engine is restarting; try again shortly.".to_string()));
+                }
+            }
+            Err(err) => {
                 let cb = pending_err.borrow_mut().remove(&id);
                 if let Some(cb) = cb {
                     cb(Err(format!("WebKit JS bridge error: {err}")));
@@ -463,15 +576,88 @@ impl AudioEngine {
     }
 }
 
+/// Encodes a JSON value directly as a safe JavaScript expression literal without
+/// double-JSON-string escaping or an extra `JSON.parse()` call on the JS side.
+fn encode_js_object_literal(value: &Value) -> String {
+    value.to_string().replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
+fn parse_validate_and_play_reply(
+    val: &Value,
+    fallback_code: &str,
+    state: &Rc<RefCell<EngineSnapshot>>,
+) -> ValidateAndPlayOutcome {
+    if val.get("valid").and_then(Value::as_bool) == Some(false) {
+        let problems = val
+            .get("problems")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["Pattern failed validation.".to_string()]);
+        return ValidateAndPlayOutcome::Rejected(problems);
+    }
+    let playback = PlaybackState::from_str(val.get("playbackState").and_then(Value::as_str).unwrap_or("playing"));
+    let active_code = val.get("activeCode").and_then(Value::as_str).unwrap_or(fallback_code).to_string();
+    let cycle = val.get("cycle").and_then(Value::as_f64).unwrap_or(0.0);
+    let cps = val.get("cps").and_then(Value::as_f64).unwrap_or(0.5);
+    {
+        let mut snap = state.borrow_mut();
+        snap.playback = playback.clone();
+        snap.active_code = active_code.clone();
+        snap.cycle = cycle;
+        snap.cps = cps;
+    }
+    ValidateAndPlayOutcome::Played(PlayConfirmation { playback, active_code, cycle, cps })
+}
+
+fn handle_web_process_terminated(
+    reason: webkit6::WebProcessTerminationReason,
+    pending: &Rc<RefCell<HashMap<u64, ReplyCb>>>,
+    state: &Rc<RefCell<EngineSnapshot>>,
+    ready: &Rc<Cell<bool>>,
+    on_event: &EventCb,
+) -> String {
+    let reason_label = match reason {
+        webkit6::WebProcessTerminationReason::Crashed => "WebKit audio process crashed",
+        webkit6::WebProcessTerminationReason::ExceededMemoryLimit => "WebKit audio process exceeded memory limit",
+        webkit6::WebProcessTerminationReason::TerminatedByApi => "WebKit audio process was terminated",
+        _ => "WebKit audio process terminated unexpectedly",
+    };
+    let err_msg = format!("{reason_label}; restarting audio engine.");
+    ready.set(false);
+    {
+        let mut snap = state.borrow_mut();
+        snap.playback = PlaybackState::Stopped;
+        snap.active_code.clear();
+        snap.cycle = 0.0;
+    }
+    // Drain callbacks before invoking them so re-entrant callers never double-borrow `pending`.
+    let callbacks: Vec<ReplyCb> = pending.borrow_mut().drain().map(|(_, cb)| cb).collect();
+    for cb in callbacks {
+        cb(Err(err_msg.clone()));
+    }
+    on_event(EngineEvent::State {
+        playback: PlaybackState::Stopped,
+        active_code: String::new(),
+        error: Some(err_msg.clone()),
+        cycle: 0.0,
+    });
+    err_msg
+}
+
 fn handle_js_message(
     msg: Value,
     pending: &Rc<RefCell<HashMap<u64, ReplyCb>>>,
     state: &Rc<RefCell<EngineSnapshot>>,
+    ready: &Rc<Cell<bool>>,
+    rapid_crashes: &Rc<Cell<u32>>,
     on_event: &EventCb,
 ) {
     let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "ready" => {
+            ready.set(true);
+            rapid_crashes.set(0);
             on_event(EngineEvent::Ready);
         }
         "reply" => {
@@ -585,6 +771,127 @@ fn fake_validate_pattern(code: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn encode_js_object_literal_avoids_double_json_and_escapes_line_separators() {
+        let payload = json!({
+            "id": 7,
+            "cmd": "validate_and_play",
+            "code": "s(\"bd*4\")\u{2028}\u{2029}",
+            "style": "blend",
+        });
+        let encoded = encode_js_object_literal(&payload);
+        assert!(encoded.starts_with('{') && encoded.ends_with('}'));
+        assert!(!encoded.contains('\u{2028}'));
+        assert!(!encoded.contains('\u{2029}'));
+        assert!(encoded.contains("\\u2028"));
+        assert!(encoded.contains("\\u2029"));
+        // Single-encoded JSON object parses back directly to the original Value.
+        let roundtrip: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, payload);
+    }
+
+    #[test]
+    fn parse_validate_and_play_reply_handles_played_and_rejected_without_disrupting_active_state() {
+        let state = Rc::new(RefCell::new(EngineSnapshot {
+            playback: PlaybackState::Stopped,
+            active_code: String::new(),
+            cycle: 0.0,
+            cps: 0.5,
+        }));
+
+        let played_reply = json!({
+            "valid": true,
+            "ok": true,
+            "playbackState": "playing",
+            "activeCode": "s(\"bd*4\").cpm(132/4)",
+            "cycle": 12.5,
+            "cps": 0.5,
+        });
+        let outcome = parse_validate_and_play_reply(&played_reply, "fallback", &state);
+        assert_eq!(
+            outcome,
+            ValidateAndPlayOutcome::Played(PlayConfirmation {
+                playback: PlaybackState::Playing,
+                active_code: "s(\"bd*4\").cpm(132/4)".to_string(),
+                cycle: 12.5,
+                cps: 0.5,
+            })
+        );
+        assert_eq!(state.borrow().playback, PlaybackState::Playing);
+        assert_eq!(state.borrow().active_code, "s(\"bd*4\").cpm(132/4)");
+
+        // Rejection must NOT clobber the active playing snapshot.
+        let rejected_reply = json!({
+            "valid": false,
+            "ok": false,
+            "problems": ["Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?)"],
+        });
+        let rejected = parse_validate_and_play_reply(&rejected_reply, "note(\"c2\").s(\"sawtoth\")", &state);
+        assert_eq!(
+            rejected,
+            ValidateAndPlayOutcome::Rejected(vec![
+                "Unknown sound names: \"sawtoth\" (did you mean \"sawtooth\"?)".to_string()
+            ])
+        );
+        assert_eq!(state.borrow().playback, PlaybackState::Playing);
+        assert_eq!(state.borrow().active_code, "s(\"bd*4\").cpm(132/4)");
+    }
+
+    #[test]
+    fn web_process_termination_fails_all_pending_callbacks_and_resets_ready_state() {
+        let pending: Rc<RefCell<HashMap<u64, ReplyCb>>> = Rc::new(RefCell::new(HashMap::new()));
+        let state = Rc::new(RefCell::new(EngineSnapshot {
+            playback: PlaybackState::Playing,
+            active_code: "s(\"bd*4\")".to_string(),
+            cycle: 8.0,
+            cps: 0.5,
+        }));
+        let ready = Rc::new(Cell::new(true));
+        let rapid_crashes = Rc::new(Cell::new(2u32));
+        let events: Rc<RefCell<Vec<EngineEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_cb = events.clone();
+        let on_event: EventCb = Rc::new(move |ev| events_cb.borrow_mut().push(ev));
+
+        let errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let err1 = errors.clone();
+        let pending_reenter = pending.clone();
+        pending.borrow_mut().insert(
+            1,
+            Box::new(move |res| {
+                // Re-entering `pending` from a callback must not panic on RefCell borrow.
+                assert!(pending_reenter.borrow().is_empty());
+                err1.borrow_mut().push(res.unwrap_err());
+            }),
+        );
+        let err2 = errors.clone();
+        pending.borrow_mut().insert(2, Box::new(move |res| err2.borrow_mut().push(res.unwrap_err())));
+
+        let msg = handle_web_process_terminated(
+            webkit6::WebProcessTerminationReason::Crashed,
+            &pending,
+            &state,
+            &ready,
+            &on_event,
+        );
+        assert!(msg.contains("crashed"), "unexpected message: {msg}");
+        assert!(!ready.get(), "ready should reset to false on crash");
+        assert!(pending.borrow().is_empty(), "pending callbacks should be drained");
+        assert_eq!(errors.borrow().len(), 2, "both pending callbacks must fail cleanly");
+        assert!(errors.borrow().iter().all(|e| e.contains("restarting audio engine")));
+        assert_eq!(state.borrow().playback, PlaybackState::Stopped);
+        assert!(state.borrow().active_code.is_empty());
+        assert!(matches!(
+            events.borrow().last(),
+            Some(EngineEvent::State { playback: PlaybackState::Stopped, error: Some(e), .. }) if e == &msg
+        ));
+
+        // Recovery ready message restores ready flag and resets rapid crash counter.
+        handle_js_message(json!({ "type": "ready" }), &pending, &state, &ready, &rapid_crashes, &on_event);
+        assert!(ready.get());
+        assert_eq!(rapid_crashes.get(), 0);
+        assert!(matches!(events.borrow().last(), Some(EngineEvent::Ready)));
+    }
 
     #[test]
     #[ignore = "live: requires GDK_BACKEND=broadway + WEBKIT_DISABLE_DMABUF_RENDERER=1"]
