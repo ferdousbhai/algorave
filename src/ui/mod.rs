@@ -15,21 +15,22 @@ use crate::presets::{
     LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_beats_per_bar, extract_bpm, match_offline_preset,
 };
 use crate::skills::SKILLS;
-use crate::store::{DjBackend, SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
+use crate::store::{DjBackend, PrefsWriter, SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
 use editor::PatternEditor;
-use gtk::{glib, prelude::*};
+use gtk::{gdk, glib, prelude::*};
 use omui::{
     Dialog, EmptyState, FileFilter, FilePicker, Keys, PickError, PickOptions, PortalFilePicker, Shell, ShortcutOverlay,
     ShortcutSection, Split, Theme, Toast,
 };
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use visualizer::Visualizer;
 
 const SINGLE_TRACK_EVOLVE_SECS: u64 = 45;
+const PREFS_SAVE_DEBOUNCE_MS: u64 = 300;
 
 /// Single source of truth for the shortcut overlay and README parity test.
 pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
@@ -106,6 +107,10 @@ pub struct Studio {
     visualizer: Rc<Visualizer>,
     editor: Rc<PatternEditor>,
     store: Store,
+    prefs_writer: Arc<PrefsWriter>,
+    prefs_save_timer: RefCell<Option<glib::SourceId>>,
+    prefs_dirty: Cell<bool>,
+    telemetry_visible: Cell<Option<bool>>,
     locator: ModelLocator,
     picker: PortalFilePicker,
     state: RefCell<StudioState>,
@@ -428,6 +433,8 @@ impl Studio {
 
         let shell = Shell::new(&window, &split.widget);
 
+        let prefs_writer = PrefsWriter::new(store.clone());
+
         let studio = Rc::new(Self {
             window: window.clone(),
             shell,
@@ -435,6 +442,10 @@ impl Studio {
             visualizer,
             editor,
             store,
+            prefs_writer,
+            prefs_save_timer: RefCell::new(None),
+            prefs_dirty: Cell::new(false),
+            telemetry_visible: Cell::new(None),
             locator,
             picker: PortalFilePicker::new(),
             state: RefCell::new(StudioState {
@@ -623,9 +634,9 @@ impl Studio {
                     let wake_ctrl = {
                         let mut st = s.state.borrow_mut();
                         st.prefs.auto_evolve = active;
-                        let _ = s.store.save_prefs(&st.prefs);
                         if !active { st.agent_control.clone() } else { None }
                     };
+                    s.save_prefs_async_now();
                     if let Some(ctrl) = wake_ctrl
                         && ctrl.is_sleeping()
                     {
@@ -732,11 +743,61 @@ impl Studio {
             });
         }
 
-        // Pause telemetry when window is hidden/minimized; clean up on close.
+        // Pause telemetry when hidden, unmapped, minimized, or suspended on another Wayland workspace.
         {
-            let eng = engine.clone();
-            window.connect_is_active_notify(move |w| {
-                eng.set_visible(w.is_visible());
+            let weak = Rc::downgrade(&studio);
+            window.connect_visible_notify(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.sync_telemetry_visibility(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            window.connect_map(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.sync_telemetry_visibility(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            window.connect_unmap(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.sync_telemetry_visibility(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            window.connect_is_active_notify(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.sync_telemetry_visibility(false);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&studio);
+            window.connect_realize(move |w| {
+                if let Some(surface) = w.surface() {
+                    let weak_mapped = weak.clone();
+                    surface.connect_mapped_notify(move |_| {
+                        if let Some(s) = weak_mapped.upgrade() {
+                            s.sync_telemetry_visibility(false);
+                        }
+                    });
+                    if let Ok(toplevel) = surface.downcast::<gdk::Toplevel>() {
+                        let weak_state = weak.clone();
+                        toplevel.connect_state_notify(move |_| {
+                            if let Some(s) = weak_state.upgrade() {
+                                s.sync_telemetry_visibility(false);
+                            }
+                        });
+                    }
+                }
+                if let Some(s) = weak.upgrade() {
+                    s.sync_telemetry_visibility(false);
+                }
             });
         }
         {
@@ -749,10 +810,12 @@ impl Studio {
                     }
                     s.state.borrow_mut().control_server = None;
                     s.engine.stop();
-                    let mut st = s.state.borrow_mut();
-                    st.prefs.last_code = s.editor.text();
-                    st.prefs.last_title = s.title_entry.text().to_string();
-                    let _ = s.store.save_prefs(&st.prefs);
+                    {
+                        let mut st = s.state.borrow_mut();
+                        st.prefs.last_code = s.editor.text();
+                        st.prefs.last_title = s.title_entry.text().to_string();
+                    }
+                    s.flush_prefs_save_sync();
                 }
                 unregister_studio(studio_key);
                 glib::Propagation::Proceed
@@ -845,58 +908,131 @@ impl Studio {
             omui::tr("Master Volume"),
             prefs.master_gain,
             Box::new(|s, v| {
-                let mut st = s.state.borrow_mut();
-                st.prefs.master_gain = v;
-                let _ = s.store.save_prefs(&st.prefs);
+                s.state.borrow_mut().prefs.master_gain = v;
                 s.engine.set_master_gain(v);
+                s.schedule_prefs_save();
             }),
         );
         add_slider(
             omui::tr("Rain"),
             prefs.ambient.rain,
             Box::new(|s, v| {
-                let mut st = s.state.borrow_mut();
-                st.prefs.ambient.rain = v;
-                let a = st.prefs.ambient.clone();
-                let _ = s.store.save_prefs(&st.prefs);
+                let a = {
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.ambient.rain = v;
+                    st.prefs.ambient.clone()
+                };
                 s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+                s.schedule_prefs_save();
             }),
         );
         add_slider(
             omui::tr("Brown Noise"),
             prefs.ambient.brown,
             Box::new(|s, v| {
-                let mut st = s.state.borrow_mut();
-                st.prefs.ambient.brown = v;
-                let a = st.prefs.ambient.clone();
-                let _ = s.store.save_prefs(&st.prefs);
+                let a = {
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.ambient.brown = v;
+                    st.prefs.ambient.clone()
+                };
                 s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+                s.schedule_prefs_save();
             }),
         );
         add_slider(
             omui::tr("Pink Noise"),
             prefs.ambient.pink,
             Box::new(|s, v| {
-                let mut st = s.state.borrow_mut();
-                st.prefs.ambient.pink = v;
-                let a = st.prefs.ambient.clone();
-                let _ = s.store.save_prefs(&st.prefs);
+                let a = {
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.ambient.pink = v;
+                    st.prefs.ambient.clone()
+                };
                 s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+                s.schedule_prefs_save();
             }),
         );
         add_slider(
             omui::tr("White Noise"),
             prefs.ambient.white,
             Box::new(|s, v| {
-                let mut st = s.state.borrow_mut();
-                st.prefs.ambient.white = v;
-                let a = st.prefs.ambient.clone();
-                let _ = s.store.save_prefs(&st.prefs);
+                let a = {
+                    let mut st = s.state.borrow_mut();
+                    st.prefs.ambient.white = v;
+                    st.prefs.ambient.clone()
+                };
                 s.engine.set_ambient(a.rain, a.brown, a.pink, a.white);
+                s.schedule_prefs_save();
             }),
         );
 
+        {
+            let weak = Rc::downgrade(self);
+            popover.connect_closed(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.flush_prefs_save_async();
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            popover.connect_hide(move |_| {
+                if let Some(s) = weak.upgrade() {
+                    s.flush_prefs_save_async();
+                }
+            });
+        }
+
         popover.set_child(Some(&box_root));
+    }
+
+    fn sync_telemetry_visibility(&self, force: bool) {
+        let visible = window_telemetry_visible(&self.window);
+        if force || self.telemetry_visible.get() != Some(visible) {
+            self.telemetry_visible.set(Some(visible));
+            self.engine.set_visible(visible);
+        }
+    }
+
+    fn cancel_prefs_save_timer(&self) {
+        if let Some(id) = self.prefs_save_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    fn schedule_prefs_save(self: &Rc<Self>) {
+        self.prefs_dirty.set(true);
+        self.cancel_prefs_save_timer();
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(PREFS_SAVE_DEBOUNCE_MS), move || {
+            if let Some(s) = weak.upgrade() {
+                s.prefs_save_timer.borrow_mut().take();
+                s.flush_prefs_save_async();
+            }
+        });
+        *self.prefs_save_timer.borrow_mut() = Some(id);
+    }
+
+    fn flush_prefs_save_async(&self) {
+        self.cancel_prefs_save_timer();
+        if self.prefs_dirty.replace(false) {
+            let prefs = self.state.borrow().prefs.clone();
+            self.prefs_writer.save_async(prefs);
+        }
+    }
+
+    fn save_prefs_async_now(&self) {
+        self.cancel_prefs_save_timer();
+        self.prefs_dirty.set(false);
+        let prefs = self.state.borrow().prefs.clone();
+        self.prefs_writer.save_async(prefs);
+    }
+
+    fn flush_prefs_save_sync(&self) {
+        self.cancel_prefs_save_timer();
+        self.prefs_dirty.set(false);
+        let prefs = self.state.borrow().prefs.clone();
+        let _ = self.prefs_writer.save_sync(&prefs);
     }
 
     fn set_sidebar_tab(self: &Rc<Self>, tab: SidebarTab) {
@@ -1154,11 +1290,11 @@ impl Studio {
                 false
             } else {
                 st.prefs.dj_backend = backend;
-                let _ = self.store.save_prefs(&st.prefs);
                 true
             }
         };
         if changed {
+            self.save_prefs_async_now();
             self.cancel_agent();
             self.update_model_badge();
         }
@@ -1175,6 +1311,7 @@ impl Studio {
                     prefs.ambient.pink,
                     prefs.ambient.white,
                 );
+                self.sync_telemetry_visibility(true);
             }
             EngineEvent::State { playback, active_code, error, cycle } => {
                 let prev_active = {
@@ -2183,6 +2320,25 @@ fn parse_optional_positive_seconds(req: &Value, field: &str) -> Result<Option<f6
     }
 }
 
+fn telemetry_visible_for_state(visible: bool, mapped: bool, toplevel_state: Option<gdk::ToplevelState>) -> bool {
+    if !visible || !mapped {
+        return false;
+    }
+    if let Some(state) = toplevel_state
+        && state.intersects(gdk::ToplevelState::MINIMIZED | gdk::ToplevelState::SUSPENDED)
+    {
+        return false;
+    }
+    true
+}
+
+fn window_telemetry_visible(window: &gtk::ApplicationWindow) -> bool {
+    let surface = window.surface();
+    let surface_mapped = surface.as_ref().is_none_or(|s| s.is_mapped());
+    let toplevel_state = surface.and_then(|s| s.downcast::<gdk::Toplevel>().ok()).map(|tl| tl.state());
+    telemetry_visible_for_state(window.is_visible(), window.is_mapped() && surface_mapped, toplevel_state)
+}
+
 fn count_children(container: &gtk::Box) -> usize {
     let mut n = 0;
     let mut child = container.first_child();
@@ -2287,5 +2443,21 @@ mod tests {
         assert_eq!(parse_optional_positive_seconds(&json!({ "seconds": 300.0 }), "seconds").unwrap(), Some(300.0));
         assert!(parse_optional_positive_seconds(&json!({ "seconds": 0.0 }), "seconds").is_err());
         assert!(parse_optional_positive_seconds(&json!({ "seconds": -1.0 }), "seconds").is_err());
+    }
+
+    #[test]
+    fn telemetry_visibility_pauses_when_unmapped_minimized_or_suspended() {
+        assert!(telemetry_visible_for_state(true, true, None));
+        assert!(telemetry_visible_for_state(true, true, Some(gdk::ToplevelState::FOCUSED)));
+        assert!(telemetry_visible_for_state(true, true, Some(gdk::ToplevelState::empty())));
+        assert!(!telemetry_visible_for_state(false, true, Some(gdk::ToplevelState::FOCUSED)));
+        assert!(!telemetry_visible_for_state(true, false, Some(gdk::ToplevelState::FOCUSED)));
+        assert!(!telemetry_visible_for_state(true, true, Some(gdk::ToplevelState::MINIMIZED)));
+        assert!(!telemetry_visible_for_state(true, true, Some(gdk::ToplevelState::SUSPENDED)));
+        assert!(!telemetry_visible_for_state(
+            true,
+            true,
+            Some(gdk::ToplevelState::TILED | gdk::ToplevelState::SUSPENDED)
+        ));
     }
 }

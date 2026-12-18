@@ -6,11 +6,13 @@
 //! Individual WAV/MP3/FLAC samples are fetched on demand from commit-pinned GitHub URLs and
 //! cached atomically in `$XDG_CACHE_HOME/algorave/samples/`.
 
-use crate::model::http_agent;
+use crate::model::{llm_http_agent, sample_http_agent};
 use crate::store::atomic_write;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const ORIGIN: &str = "algorave://app";
@@ -22,6 +24,8 @@ const RAW_GITHUB: &str = "https://raw.githubusercontent.com";
 
 const MAX_SAMPLE_BYTES: u64 = 16 * 1024 * 1024;
 const SAMPLE_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+const SAMPLE_FETCH_RETRIES: usize = 2;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 const ENGINE_INDEX_HTML: &[u8] = include_bytes!("../engine/dist/index.html");
 const ENGINE_JS: &[u8] = include_bytes!("../engine/dist/engine.js");
@@ -37,50 +41,103 @@ pub struct AssetResponse {
     pub mime: &'static str,
 }
 
+struct InFlightFetch {
+    result: Mutex<Option<Result<Vec<u8>, String>>>,
+    ready: Condvar,
+}
+
+impl InFlightFetch {
+    fn new() -> Self {
+        Self { result: Mutex::new(None), ready: Condvar::new() }
+    }
+
+    fn complete(&self, res: Result<Vec<u8>, String>) {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(res);
+            self.ready.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<Vec<u8>, String> {
+        let guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.ready.wait_while(guard, |opt| opt.is_none()).unwrap_or_else(|e| e.into_inner());
+        guard.clone().unwrap_or_else(|| Err("Sample fetch aborted.".to_string()))
+    }
+}
+
+struct InFlightGuard {
+    map: Arc<Mutex<HashMap<String, Arc<InFlightFetch>>>>,
+    key: String,
+    slot: Arc<InFlightFetch>,
+    finished: bool,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, res: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+        self.finished = true;
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.slot.complete(res.clone());
+        res
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            self.slot.complete(Err("Sample fetch cancelled.".to_string()));
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SampleCache {
     cache_root: PathBuf,
     offline_only: bool,
     upstream_base: String,
+    in_flight: Arc<Mutex<HashMap<String, Arc<InFlightFetch>>>>,
 }
 
 impl SampleCache {
     pub fn open_default() -> Self {
         let root = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("algorave").join("samples");
         let offline_only = std::env::var("ALGORAVE_OFFLINE_SAMPLES").is_ok_and(|v| v == "1");
-        Self { cache_root: root, offline_only, upstream_base: RAW_GITHUB.to_string() }
+        Self {
+            cache_root: root,
+            offline_only,
+            upstream_base: RAW_GITHUB.to_string(),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     #[cfg(test)]
     pub fn for_test(cache_root: PathBuf, upstream_base: String, offline_only: bool) -> Self {
-        Self { cache_root, offline_only, upstream_base }
+        Self { cache_root, offline_only, upstream_base, in_flight: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    /// Look up a built-in embedded engine asset or manifest without allocating.
+    pub fn resolve_embedded(raw_path: &str) -> Option<(&'static [u8], &'static str)> {
+        let path = raw_path.split(['?', '#']).next().unwrap_or("/");
+        match path {
+            "/" | "/index.html" => Some((ENGINE_INDEX_HTML, "text/html; charset=utf-8")),
+            "/engine.js" => Some((ENGINE_JS, "text/javascript; charset=utf-8")),
+            "/superdough-worklets.js" => Some((WORKLET_JS, "text/javascript; charset=utf-8")),
+            "/samples/manifests/dirt.json" => Some((MANIFEST_DIRT, "application/json")),
+            "/samples/manifests/machines.json" => Some((MANIFEST_MACHINES, "application/json")),
+            "/samples/manifests/piano.json" => Some((MANIFEST_PIANO, "application/json")),
+            "/samples/manifests/aliases.json" => Some((MANIFEST_ALIASES, "application/json")),
+            _ => None,
+        }
     }
 
     /// Resolve a path under `algorave://app` (starting with `/`).
     pub fn resolve(&self, raw_path: &str) -> Result<AssetResponse, String> {
-        let path = raw_path.split(['?', '#']).next().unwrap_or("/");
-        match path {
-            "/" | "/index.html" => {
-                Ok(AssetResponse { bytes: ENGINE_INDEX_HTML.to_vec(), mime: "text/html; charset=utf-8" })
-            }
-            "/engine.js" => Ok(AssetResponse { bytes: ENGINE_JS.to_vec(), mime: "text/javascript; charset=utf-8" }),
-            "/superdough-worklets.js" => {
-                Ok(AssetResponse { bytes: WORKLET_JS.to_vec(), mime: "text/javascript; charset=utf-8" })
-            }
-            "/samples/manifests/dirt.json" => {
-                Ok(AssetResponse { bytes: MANIFEST_DIRT.to_vec(), mime: "application/json" })
-            }
-            "/samples/manifests/machines.json" => {
-                Ok(AssetResponse { bytes: MANIFEST_MACHINES.to_vec(), mime: "application/json" })
-            }
-            "/samples/manifests/piano.json" => {
-                Ok(AssetResponse { bytes: MANIFEST_PIANO.to_vec(), mime: "application/json" })
-            }
-            "/samples/manifests/aliases.json" => {
-                Ok(AssetResponse { bytes: MANIFEST_ALIASES.to_vec(), mime: "application/json" })
-            }
-            _ => self.resolve_sample(path),
+        if let Some((bytes, mime)) = Self::resolve_embedded(raw_path) {
+            return Ok(AssetResponse { bytes: bytes.to_vec(), mime });
         }
+        let path = raw_path.split(['?', '#']).next().unwrap_or("/");
+        self.resolve_sample(path)
     }
 
     fn resolve_sample(&self, path: &str) -> Result<AssetResponse, String> {
@@ -121,26 +178,95 @@ impl SampleCache {
             safe_segments.iter().map(|s| percent_encode_segment(s)).collect::<Vec<_>>().join("/");
         let url = format!("{upstream_prefix}/{encoded_upstream_path}");
 
-        let agent = http_agent(SAMPLE_FETCH_TIMEOUT);
-        let mut resp =
-            agent.get(&url).call().map_err(|e| format!("Failed fetching sample {pack}/{decoded_rel}: {e}"))?;
-        let status = resp.status().as_u16();
-        if status != 200 {
-            return Err(format!("Upstream returned HTTP {status} for {pack}/{decoded_rel}"));
-        }
-        let mut bytes = Vec::new();
-        resp.body_mut()
-            .as_reader()
-            .take(MAX_SAMPLE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Read sample {pack}/{decoded_rel}: {e}"))?;
-        if bytes.len() as u64 > MAX_SAMPLE_BYTES {
-            return Err("Sample exceeds size limit.".to_string());
-        }
+        // Singleflight: coalesce concurrent fetches of the same sample URL onto one HTTP GET.
+        let leader_slot = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&url) {
+                Err(Arc::clone(existing))
+            } else {
+                // Re-check disk cache under the singleflight lock in case a previous leader just landed it.
+                if let Ok(cached) = fs::read(&cache_path)
+                    && !cached.is_empty()
+                {
+                    return Ok(AssetResponse { bytes: cached, mime });
+                }
+                let slot = Arc::new(InFlightFetch::new());
+                map.insert(url.clone(), Arc::clone(&slot));
+                Ok(slot)
+            }
+        };
 
-        let _ = atomic_write(&cache_path, &bytes);
+        let slot = match leader_slot {
+            Ok(slot) => slot,
+            Err(waiter) => return Ok(AssetResponse { bytes: waiter.wait()?, mime }),
+        };
+        let guard = InFlightGuard { map: Arc::clone(&self.in_flight), key: url.clone(), slot, finished: false };
+
+        let label = format!("{pack}/{decoded_rel}");
+        let res = fetch_sample_bytes(&url, &label).inspect(|bytes| {
+            let _ = atomic_write(&cache_path, bytes);
+        });
+        let bytes = guard.finish(res)?;
         Ok(AssetResponse { bytes, mime })
     }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        ipv6.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn fetch_sample_bytes(url: &str, label: &str) -> Result<Vec<u8>, String> {
+    let agent = if is_loopback_url(url) { llm_http_agent() } else { sample_http_agent() };
+    let mut last_err = String::new();
+    for attempt in 0..=SAMPLE_FETCH_RETRIES {
+        let req = agent.get(url).config().timeout_global(Some(SAMPLE_FETCH_TIMEOUT)).build();
+        match req.call() {
+            Ok(mut resp) => {
+                let status = resp.status().as_u16();
+                if status == 200 {
+                    let mut bytes = Vec::new();
+                    match resp.body_mut().as_reader().take(MAX_SAMPLE_BYTES + 1).read_to_end(&mut bytes) {
+                        Ok(_) if bytes.len() as u64 > MAX_SAMPLE_BYTES => {
+                            return Err("Sample exceeds size limit.".to_string());
+                        }
+                        Ok(_) => return Ok(bytes),
+                        Err(e) => {
+                            last_err = format!("Read sample {label}: {e}");
+                        }
+                    }
+                } else {
+                    last_err = format!("Upstream returned HTTP {status} for {label}");
+                    let retryable = status == 429 || (500..600).contains(&status);
+                    if !retryable || attempt == SAMPLE_FETCH_RETRIES {
+                        return Err(last_err);
+                    }
+                    let delay = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+                        .unwrap_or_else(|| Duration::from_millis(200 * (attempt as u64 + 1)));
+                    std::thread::sleep(delay);
+                    continue;
+                }
+            }
+            Err(e) => {
+                last_err = format!("Failed fetching sample {label}: {e}");
+            }
+        }
+        if attempt < SAMPLE_FETCH_RETRIES {
+            std::thread::sleep(Duration::from_millis(200 * (attempt as u64 + 1)));
+        }
+    }
+    Err(last_err)
 }
 
 fn sanitize_relative_segments(rel: &str) -> Result<Vec<String>, String> {
@@ -268,5 +394,42 @@ mod tests {
         let offline = SampleCache::for_test(dir.path().to_path_buf(), "http://127.0.0.1:1".into(), true);
         let second = offline.resolve("/samples/dirt/bd/BT0A0A7.wav").unwrap();
         assert_eq!(second.bytes, b"RIFFWAVEFAKE");
+    }
+
+    #[test]
+    fn singleflight_coalesces_concurrent_requests_for_same_sample() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let handle = std::thread::spawn(move || {
+            while let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(300)) {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = req.respond(tiny_http::Response::from_data(b"SINGLEFLIGHT".to_vec()));
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let cache = SampleCache::for_test(dir.path().to_path_buf(), format!("http://{addr}"), false);
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                let c = cache.clone();
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    c.resolve("/samples/dirt/bd/BT0A0A7.wav").unwrap().bytes
+                })
+            })
+            .collect();
+
+        for w in workers {
+            assert_eq!(w.join().unwrap(), b"SINGLEFLIGHT");
+        }
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "expected exactly one upstream fetch");
     }
 }

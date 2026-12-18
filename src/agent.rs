@@ -3,7 +3,7 @@
 //! musical hold), Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline
 //! `<think>` splitting, sliding-window context trimming, and deterministic tool_call replay.
 
-use crate::model::{DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, http_agent, read_bounded_utf8};
+use crate::model::{DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, llm_http_agent, read_bounded_utf8};
 use crate::skills::SYSTEM_PROMPT;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -802,9 +802,14 @@ fn stream_round(
     }
 
     let encoded = serde_json::to_vec(&payload).map_err(|e| RoundErr::Other(e.to_string()))?;
-    let agent = http_agent(ROUND_TIMEOUT);
-    let mut req =
-        agent.post(&endpoint).header("Content-Type", "application/json").header("Accept", "text/event-stream");
+    let mut req = llm_http_agent()
+        .post(&endpoint)
+        .config()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(ROUND_TIMEOUT))
+        .build()
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream");
     if let Some(key) = model.api_key.as_deref() {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }

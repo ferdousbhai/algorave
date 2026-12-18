@@ -10,19 +10,19 @@
 
 use serde_json::Value;
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
 const DEFAULT_URLS: &[&str] = &["http://127.0.0.1:9931/v1", "http://127.0.0.1:8080/v1"];
 const DISABLED_VALUES: &[&str] = &["none", "off", "false", "0", "disabled"];
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
-const HOLD_RELEASE_WAIT: Duration = Duration::from_secs(2);
+const SAMPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 // Defensive memory bounds for local/proxy OpenAI JSON replies (matching MAX_SAMPLE_BYTES in samples.rs).
 pub const MAX_MODELS_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHAT_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -70,33 +70,40 @@ impl DiscoveredModel {
     }
 }
 
-/// Keeps an `omarchy-local-ai` model held as in-use for the duration of an agent turn.
-pub struct ModelHold(Option<Child>);
+/// Keeps an `omarchy-local-ai` model held as in-use for the duration of an agent turn
+/// via a shared `flock(LOCK_SH)` on `$HOME/.local/state/omarchy/agent-local/holds/<rid>`.
+/// Dropping closes the file descriptor (never unlinking the hold file) so the kernel
+/// releases the shared lock immediately and automatically on crash.
+pub struct ModelHold {
+    _file: Option<File>,
+}
 
 impl ModelHold {
     pub fn none() -> Self {
-        Self(None)
+        Self { _file: None }
+    }
+
+    fn acquire_in(home: &Path, recipe: &str) -> Self {
+        Self { _file: acquire_hold_file(home, recipe) }
     }
 }
 
-impl Drop for ModelHold {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            drop(child.stdin.take());
-            let deadline = Instant::now() + HOLD_RELEASE_WAIT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                }
-            }
-        }
+fn is_valid_recipe_id(rid: &str) -> bool {
+    !rid.is_empty()
+        && rid
+            .split(['.', '-'])
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+fn acquire_hold_file(home: &Path, recipe: &str) -> Option<File> {
+    if !is_valid_recipe_id(recipe) {
+        return None;
     }
+    let holds_dir = home.join(".local/state/omarchy/agent-local/holds");
+    fs::create_dir_all(&holds_dir).ok()?;
+    let file = OpenOptions::new().create(true).append(true).open(holds_dir.join(recipe)).ok()?;
+    file.lock_shared().ok()?;
+    Some(file)
 }
 
 #[derive(Clone, Debug)]
@@ -236,14 +243,8 @@ impl ModelLocator {
                     model = refreshed;
                 }
             }
-            let held = Command::new(&self.omarchy_cmd)
-                .args(["hold", &recipe])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok();
-            return Ok((model, ModelHold(held)));
+            let hold = ModelHold::acquire_in(&self.home, &recipe);
+            return Ok((model, hold));
         }
         Ok((model, ModelHold::none()))
     }
@@ -361,12 +362,14 @@ fn probe_openai_server(
     api_key: Option<String>,
     want_model: Option<&str>,
 ) -> Result<DiscoveredModel, String> {
-    if !is_port_reachable(base_url) {
-        return Err("port unreachable".to_string());
-    }
     let models_url = format!("{}/models", base_url.trim_end_matches('/'));
-    let agent = http_agent(HTTP_PROBE_TIMEOUT);
-    let mut req = agent.get(&models_url).header("Accept", "application/json");
+    let mut req = llm_http_agent()
+        .get(&models_url)
+        .config()
+        .timeout_connect(Some(TCP_PROBE_TIMEOUT))
+        .timeout_global(Some(HTTP_PROBE_TIMEOUT))
+        .build()
+        .header("Accept", "application/json");
     if let Some(key) = api_key.as_deref() {
         req = req.header("Authorization", &format!("Bearer {key}"));
     }
@@ -471,41 +474,34 @@ pub fn normalize_v1_url(raw: &str) -> String {
     if !after_scheme.contains('/') { format!("{with_scheme}/v1") } else { with_scheme }
 }
 
-fn is_port_reachable(url: &str) -> bool {
-    let (tls, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let default_port = if tls { 443 } else { 80 };
-    let (host, port) = if let Some(ipv6) = authority.strip_prefix('[') {
-        let Some((h, tail)) = ipv6.split_once(']') else {
-            return false;
-        };
-        let p = tail.strip_prefix(':').and_then(|s| s.parse().ok()).unwrap_or(default_port);
-        (h, p)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        let Ok(port) = p.parse::<u16>() else {
-            return false;
-        };
-        (h, port)
-    } else {
-        (authority, default_port)
-    };
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        return false;
-    };
-    let addrs: Vec<SocketAddr> = addrs.collect();
-    addrs.iter().any(|a| TcpStream::connect_timeout(a, TCP_PROBE_TIMEOUT).is_ok())
+/// Shared HTTP/TLS connection pool for loopback and tailnet LLM endpoints.
+/// Always bypasses system proxies so local/tailnet traffic and Bearer keys never leak.
+pub fn llm_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(None)
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .build()
+            .into()
+    })
 }
 
-pub fn http_agent(timeout: Duration) -> ureq::Agent {
-    let config =
-        ureq::Agent::config_builder().timeout_global(Some(timeout)).http_status_as_error(false).proxy(None).build();
-    config.into()
+/// Shared HTTP/TLS connection pool for public CDN sample fetches (GitHub raw).
+/// Honors standard system proxy environment variables (`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`).
+pub fn sample_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(SAMPLE_CONNECT_TIMEOUT))
+            .max_idle_connections(12)
+            .max_idle_connections_per_host(6)
+            .build()
+            .into()
+    })
 }
 
 fn valid_key(raw: &str) -> Option<String> {
@@ -650,5 +646,35 @@ mod tests {
         let found = loc.discover().unwrap();
         assert_eq!(found.model_id, "router/model-00000-with-long-metadata-entry");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn direct_flock_hold_matches_omarchy_local_ai_abi() {
+        let dir = TempDir::new().unwrap();
+        let hold_path = dir.path().join(".local/state/omarchy/agent-local/holds/qwen3.5-9b");
+
+        // Reject malformed recipe IDs that could traverse outside holds/.
+        assert!(!is_valid_recipe_id("../escape"));
+        assert!(!is_valid_recipe_id(""));
+        assert!(!is_valid_recipe_id("BadCase"));
+        assert!(is_valid_recipe_id("qwen3.5-9b"));
+
+        let hold = ModelHold::acquire_in(dir.path(), "qwen3.5-9b");
+        assert!(hold._file.is_some());
+        assert!(hold_path.exists());
+
+        // Exclusive non-blocking lock (as used by `omarchy models stop --unless-used`) must block.
+        let probe_ex = OpenOptions::new().create(true).append(true).open(&hold_path).unwrap();
+        assert!(matches!(probe_ex.try_lock(), Err(fs::TryLockError::WouldBlock)));
+
+        // Another shared lock (second app using the same model) must succeed.
+        let probe_sh = OpenOptions::new().create(true).append(true).open(&hold_path).unwrap();
+        probe_sh.try_lock_shared().unwrap();
+        drop(probe_sh);
+
+        // Dropping ModelHold releases LOCK_SH without unlinking the hold file.
+        drop(hold);
+        assert!(hold_path.exists());
+        probe_ex.try_lock().unwrap();
     }
 }

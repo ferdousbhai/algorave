@@ -143,35 +143,59 @@ pub fn configure_audio_env() {
     }
 }
 
+const SAMPLE_WORKERS: usize = 6;
+
+fn finish_scheme_ok(req: &webkit6::URISchemeRequest, bytes: glib::Bytes, mime: &str) {
+    let len = bytes.len() as i64;
+    let stream = gio::MemoryInputStream::from_bytes(&bytes);
+    let resp = webkit6::URISchemeResponse::new(&stream, len);
+    resp.set_status(200, Some("OK"));
+    resp.set_content_type(mime);
+    let headers = webkit6::soup::MessageHeaders::new(webkit6::soup::MessageHeadersType::Response);
+    headers.append("Access-Control-Allow-Origin", "*");
+    resp.set_http_headers(headers);
+    req.finish_with_response(&resp);
+}
+
 fn register_algorave_scheme(cache: Arc<SampleCache>) {
     SCHEME_REGISTERED.call_once(move || {
         let ctx = webkit6::WebContext::default().expect("WebKit default context");
         if let Some(pw_sock) = pipewire_socket_path() {
             ctx.add_path_to_sandbox(&pw_sock, false);
         }
-        let cache_for_scheme = cache.clone();
+
+        // Bounded worker pool for disk/network sample resolution (embedded assets serve synchronously zero-copy).
+        type SampleJob = (String, async_channel::Sender<Result<crate::samples::AssetResponse, String>>);
+        let (job_tx, job_rx) = async_channel::unbounded::<SampleJob>();
+        for idx in 0..SAMPLE_WORKERS {
+            let rx = job_rx.clone();
+            let cache_worker = Arc::clone(&cache);
+            let _ = std::thread::Builder::new().name(format!("algorave-sample-{idx}")).spawn(move || {
+                while let Ok((path, reply_tx)) = rx.recv_blocking() {
+                    let res = cache_worker.resolve(&path);
+                    let _ = reply_tx.send_blocking(res);
+                }
+            });
+        }
+
         ctx.register_uri_scheme("algorave", move |req| {
             let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
             let path = uri.strip_prefix(ORIGIN).unwrap_or("/").to_owned();
-            let cache = cache_for_scheme.clone();
+            if let Some((bytes, mime)) = SampleCache::resolve_embedded(&path) {
+                finish_scheme_ok(req, glib::Bytes::from_static(bytes), mime);
+                return;
+            }
             let req = req.clone();
             let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let res = cache.resolve(&path);
-                let _ = tx.send_blocking(res);
-            });
+            if job_tx.send_blocking((path, tx)).is_err() {
+                let mut err = glib::Error::new(gio::IOErrorEnum::Failed, "Sample worker pool stopped");
+                req.finish_error(&mut err);
+                return;
+            }
             glib::spawn_future_local(async move {
                 match rx.recv().await {
                     Ok(Ok(asset)) => {
-                        let len = asset.bytes.len() as i64;
-                        let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(asset.bytes));
-                        let resp = webkit6::URISchemeResponse::new(&stream, len);
-                        resp.set_status(200, Some("OK"));
-                        resp.set_content_type(asset.mime);
-                        let headers = webkit6::soup::MessageHeaders::new(webkit6::soup::MessageHeadersType::Response);
-                        headers.append("Access-Control-Allow-Origin", "*");
-                        resp.set_http_headers(headers);
-                        req.finish_with_response(&resp);
+                        finish_scheme_ok(&req, glib::Bytes::from_owned(asset.bytes), asset.mime);
                     }
                     Ok(Err(why)) => {
                         let mut err = glib::Error::new(gio::IOErrorEnum::NotFound, &why);

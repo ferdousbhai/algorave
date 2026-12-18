@@ -5,7 +5,11 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SavedPattern {
@@ -88,6 +92,7 @@ impl Default for StudioPrefs {
     }
 }
 
+#[derive(Clone)]
 pub struct Store {
     data_dir: PathBuf,
 }
@@ -187,11 +192,95 @@ impl Store {
     }
 }
 
+struct PrefsWriterState {
+    pending: Option<StudioPrefs>,
+    writing: bool,
+}
+
+/// Serializes off-UI-thread preference saves and coalesces rapid updates while
+/// guaranteeing synchronous flushes (e.g. on window close) never race a background write.
+pub struct PrefsWriter {
+    store: Store,
+    state: Mutex<PrefsWriterState>,
+    idle: Condvar,
+}
+
+impl PrefsWriter {
+    pub fn new(store: Store) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            state: Mutex::new(PrefsWriterState { pending: None, writing: false }),
+            idle: Condvar::new(),
+        })
+    }
+
+    pub fn save_async(self: &Arc<Self>, prefs: StudioPrefs) {
+        let should_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending = Some(prefs);
+            if st.writing {
+                false
+            } else {
+                st.writing = true;
+                true
+            }
+        };
+        if should_spawn {
+            self.spawn_drain();
+        }
+    }
+
+    pub fn save_sync(self: &Arc<Self>, prefs: &StudioPrefs) -> Result<(), String> {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending = None;
+            st = self.idle.wait_while(st, |s| s.writing).unwrap_or_else(|e| e.into_inner());
+            st.writing = true;
+        }
+        let res = self.store.save_prefs(prefs);
+        let should_spawn = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.pending.is_some() {
+                true
+            } else {
+                st.writing = false;
+                self.idle.notify_all();
+                false
+            }
+        };
+        if should_spawn {
+            self.spawn_drain();
+        }
+        res
+    }
+
+    fn spawn_drain(self: &Arc<Self>) {
+        let writer = Arc::clone(self);
+        std::thread::spawn(move || {
+            loop {
+                let next = {
+                    let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match st.pending.take() {
+                        Some(prefs) => prefs,
+                        None => {
+                            st.writing = false;
+                            writer.idle.notify_all();
+                            return;
+                        }
+                    }
+                };
+                let _ = writer.store.save_prefs(&next);
+            }
+        });
+    }
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), unix_millis()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}.{}", std::process::id(), unix_millis(), seq));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -280,5 +369,44 @@ mod tests {
     fn filename_slugifies_cleanly() {
         assert_eq!(pattern_filename("Warehouse 4AM!"), "warehouse-4am.strudel");
         assert_eq!(pattern_filename("   "), "algorave-pattern.strudel");
+    }
+
+    #[test]
+    fn atomic_write_handles_concurrent_same_millisecond_writes() {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("concurrent.json");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let path = target.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let body = format!("{{\"t\":{t},\"i\":{i}}}");
+                        atomic_write(&path, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_raw = fs::read_to_string(&target).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&final_raw).unwrap();
+        assert!(parsed.get("t").is_some());
+    }
+
+    #[test]
+    fn prefs_writer_coalesces_async_and_flushes_sync_in_order() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let writer = PrefsWriter::new(store.clone());
+
+        for step in 1..=20 {
+            let prefs = StudioPrefs { master_gain: f64::from(step) / 20.0, ..Default::default() };
+            writer.save_async(prefs);
+        }
+        let final_prefs = StudioPrefs { master_gain: 0.42, last_title: "Final".to_string(), ..Default::default() };
+        writer.save_sync(&final_prefs).unwrap();
+
+        assert_eq!(store.load_prefs(), final_prefs);
     }
 }
