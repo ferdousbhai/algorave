@@ -8,7 +8,7 @@
 set -euo pipefail
 
 REPO="ferdousbhai/algorave"
-RELEASE_TAG="${ALGORAVE_RELEASE_TAG:-v0.2.2}"
+RELEASE_TAG="${ALGORAVE_RELEASE_TAG:-v0.3.0}"
 BASE_URL="${ALGORAVE_RELEASES:-https://github.com/$REPO/releases/download/$RELEASE_TAG}"
 WITH_SKILL=0
 
