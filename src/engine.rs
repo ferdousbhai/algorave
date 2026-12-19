@@ -15,10 +15,51 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use webkit6::prelude::*;
 
 static SCHEME_REGISTERED: Once = Once::new();
+static NEXT_SCHEME_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static PENDING_SCHEME_REQS: RefCell<HashMap<u64, webkit6::URISchemeRequest>> = RefCell::new(HashMap::new());
+}
+
+struct SchemeReplyToken(Option<u64>);
+
+impl SchemeReplyToken {
+    fn finish(mut self, res: Result<crate::samples::AssetResponse, String>) {
+        if let Some(id) = self.0.take() {
+            glib::MainContext::default().invoke(move || {
+                let req = PENDING_SCHEME_REQS.with(|m| m.borrow_mut().remove(&id));
+                if let Some(req) = req {
+                    match res {
+                        Ok(asset) => finish_scheme_ok(&req, glib::Bytes::from_owned(asset.bytes), asset.mime),
+                        Err(why) => {
+                            let mut err = glib::Error::new(gio::IOErrorEnum::NotFound, &why);
+                            req.finish_error(&mut err);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Drop for SchemeReplyToken {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            glib::MainContext::default().invoke(move || {
+                let req = PENDING_SCHEME_REQS.with(|m| m.borrow_mut().remove(&id));
+                if let Some(req) = req {
+                    let mut err = glib::Error::new(gio::IOErrorEnum::Failed, "Asset loader cancelled");
+                    req.finish_error(&mut err);
+                }
+            });
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -180,15 +221,17 @@ fn register_algorave_scheme(cache: Arc<SampleCache>) {
         }
 
         // Bounded worker pool for disk/network sample resolution (embedded assets serve synchronously zero-copy).
-        type SampleJob = (String, async_channel::Sender<Result<crate::samples::AssetResponse, String>>);
-        let (job_tx, job_rx) = async_channel::unbounded::<SampleJob>();
+        let (job_tx, job_rx) = mpsc::channel::<(String, SchemeReplyToken)>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
         for idx in 0..SAMPLE_WORKERS {
-            let rx = job_rx.clone();
+            let rx = Arc::clone(&job_rx);
             let cache_worker = Arc::clone(&cache);
             let _ = std::thread::Builder::new().name(format!("algorave-sample-{idx}")).spawn(move || {
-                while let Ok((path, reply_tx)) = rx.recv_blocking() {
+                loop {
+                    let job = { rx.lock().unwrap_or_else(|e| e.into_inner()).recv() };
+                    let Ok((path, token)) = job else { break };
                     let res = cache_worker.resolve(&path);
-                    let _ = reply_tx.send_blocking(res);
+                    token.finish(res);
                 }
             });
         }
@@ -200,28 +243,17 @@ fn register_algorave_scheme(cache: Arc<SampleCache>) {
                 finish_scheme_ok(req, glib::Bytes::from_static(bytes), mime);
                 return;
             }
-            let req = req.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            if job_tx.send_blocking((path, tx)).is_err() {
+            let id = NEXT_SCHEME_REQ_ID.fetch_add(1, Ordering::Relaxed);
+            PENDING_SCHEME_REQS.with(|m| {
+                m.borrow_mut().insert(id, req.clone());
+            });
+            if job_tx.send((path, SchemeReplyToken(Some(id)))).is_err() {
+                PENDING_SCHEME_REQS.with(|m| {
+                    m.borrow_mut().remove(&id);
+                });
                 let mut err = glib::Error::new(gio::IOErrorEnum::Failed, "Sample worker pool stopped");
                 req.finish_error(&mut err);
-                return;
             }
-            glib::spawn_future_local(async move {
-                match rx.recv().await {
-                    Ok(Ok(asset)) => {
-                        finish_scheme_ok(&req, glib::Bytes::from_owned(asset.bytes), asset.mime);
-                    }
-                    Ok(Err(why)) => {
-                        let mut err = glib::Error::new(gio::IOErrorEnum::NotFound, &why);
-                        req.finish_error(&mut err);
-                    }
-                    Err(_) => {
-                        let mut err = glib::Error::new(gio::IOErrorEnum::Failed, "Asset loader cancelled");
-                        req.finish_error(&mut err);
-                    }
-                }
-            });
         });
         if let Some(sec) = ctx.security_manager() {
             sec.register_uri_scheme_as_secure("algorave");

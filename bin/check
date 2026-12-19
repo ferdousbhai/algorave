@@ -4,17 +4,49 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "==> 1/4 Strudel engine typecheck & real-engine tests"
+echo "==> 1/5 Cargo.lock external-crate budget"
+python3 - <<'PY'
+import sys, tomllib
+
+MAX_EXTERNAL_CRATES = 79
+BANNED = {
+    "async-channel",
+    "aws-lc-rs",
+    "dirs",
+    "httparse",
+    "hyper",
+    "reqwest",
+    "ring",
+    "rustls",
+    "tempfile",
+    "tiny_http",
+    "tokio",
+    "ureq",
+}
+
+with open("Cargo.lock", "rb") as f:
+    lock = tomllib.load(f)
+
+ext = [p["name"] for p in lock["package"] if p["name"] != "algorave"]
+found_banned = sorted(BANNED.intersection(ext))
+if found_banned:
+    sys.exit(f"Banned crates present in Cargo.lock: {', '.join(found_banned)}")
+if len(ext) > MAX_EXTERNAL_CRATES:
+    sys.exit(f"Cargo.lock external crate count {len(ext)} exceeds budget {MAX_EXTERNAL_CRATES}")
+print(f"Cargo.lock ok: {len(ext)}/{MAX_EXTERNAL_CRATES} external crates")
+PY
+
+echo "==> 2/5 Strudel engine typecheck & real-engine tests"
 (cd engine && pnpm run typecheck && pnpm test)
 
-echo "==> 2/4 Rust format & clippy"
+echo "==> 3/5 Rust format & clippy"
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 
-echo "==> 3/4 Rust unit & integration tests"
+echo "==> 4/5 Rust unit & integration tests"
 cargo test
 
-echo "==> 4/4 Headless Broadway QA"
+echo "==> 5/5 Headless Broadway QA"
 if [[ -z "${ALGORAVE_QA_SHOT_DIR:-}" ]]; then
   TMP_SHOTS="$(mktemp -d)"
   trap 'rm -rf "$TMP_SHOTS"' EXIT

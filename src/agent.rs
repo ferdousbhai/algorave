@@ -3,8 +3,10 @@
 //! musical hold), Inkling `reasoning_effort` calibration with HTTP 400 fallback, inline
 //! `<think>` splitting, sliding-window context trimming, and deterministic tool_call replay.
 
+use crate::http::{self, Abort};
 use crate::model::{
-    DiscoveredModel, MAX_CHAT_RESPONSE_BYTES, ModelLocator, new_cancelable_llm_agent, read_bounded_utf8,
+    DiscoveredModel, LLM_CONNECT_TIMEOUT, LLM_IDLE_READ_TIMEOUT, LLM_WRITE_TIMEOUT, MAX_CHAT_RESPONSE_BYTES,
+    ModelLocator, read_bounded_utf8,
 };
 use crate::skills::SYSTEM_PROMPT;
 use serde::ser::SerializeSeq;
@@ -45,13 +47,13 @@ impl WakeReason {
 struct ControlInner {
     wake_reason: Option<WakeReason>,
     steer_message: Option<String>,
-    stream_agent: Option<ureq::Agent>,
 }
 
 /// Shared synchronization handle for an active live DJ session (local model OR external CLI `sleep`).
 /// Supports instant cancellation, early "Next now" wake-up, and live steering while holding a groove.
 pub struct SessionControl {
     abort: AtomicBool,
+    http_abort: Abort,
     sleeping: AtomicBool,
     sleep_scale: f64,
     inner: Mutex<ControlInner>,
@@ -71,6 +73,7 @@ impl SessionControl {
     pub fn with_sleep_scale(sleep_scale: f64) -> Arc<Self> {
         Arc::new(Self {
             abort: AtomicBool::new(false),
+            http_abort: Abort::new(),
             sleeping: AtomicBool::new(false),
             sleep_scale: sleep_scale.clamp(0.0005, 10.0),
             inner: Mutex::new(ControlInner::default()),
@@ -86,27 +89,20 @@ impl SessionControl {
         self.sleeping.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn stream_agent(&self) -> Option<ureq::Agent> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.abort.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(g.stream_agent.get_or_insert_with(new_cancelable_llm_agent).clone())
+    pub(crate) fn http_abort(&self) -> &Abort {
+        &self.http_abort
     }
 
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Release);
-        let agent = {
+        {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.wake_reason = Some(WakeReason::Stopped);
-            g.stream_agent.take()
-        };
-        self.cvar.notify_all();
-        if let Some(agent) = agent {
-            // Directly shuts down active HTTP and rustls HTTPS sockets via
-            // TcpStream::shutdown(Shutdown::Both) and refuses further connects.
-            agent.shutdown();
         }
+        self.cvar.notify_all();
+        // Directly shuts down active HTTP and libcurl TLS sockets via
+        // TcpStream::shutdown(Shutdown::Both) and aborts in-flight handshakes.
+        self.http_abort.abort();
     }
 
     pub fn wake(&self, reason: WakeReason) {
@@ -861,9 +857,9 @@ fn stream_round(
     control: &Arc<SessionControl>,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<RoundReply, RoundErr> {
-    let Some(agent) = control.stream_agent() else {
+    if control.is_aborted() {
         return Err(RoundErr::Aborted);
-    };
+    }
 
     let endpoint = if model.url.ends_with("/chat/completions") {
         model.url.clone()
@@ -884,13 +880,27 @@ fn stream_round(
     };
 
     let encoded = serde_json::to_vec(&payload).map_err(|e| RoundErr::Other(e.to_string()))?;
-    let mut req =
-        agent.post(&endpoint).header("Content-Type", "application/json").header("Accept", "text/event-stream");
-    if let Some(key) = model.api_key.as_deref() {
-        req = req.header("Authorization", &format!("Bearer {key}"));
+    let auth_header = model.api_key.as_deref().map(|key| format!("Bearer {key}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json"), ("Accept", "text/event-stream")];
+    if let Some(auth) = auth_header.as_deref() {
+        headers.push(("Authorization", auth));
     }
 
-    let mut resp = req.send(&encoded[..]).map_err(|e| {
+    let mut resp = http::send(http::Request {
+        method: "POST",
+        url: &endpoint,
+        headers: &headers,
+        body: Some(&encoded),
+        timeouts: http::Timeouts {
+            connect: Some(LLM_CONNECT_TIMEOUT),
+            read: Some(LLM_IDLE_READ_TIMEOUT),
+            write: Some(LLM_WRITE_TIMEOUT),
+            deadline: None,
+        },
+        use_proxy: false,
+        abort: Some(control.http_abort()),
+    })
+    .map_err(|e| {
         if control.is_aborted() {
             RoundErr::Aborted
         } else {
@@ -901,10 +911,10 @@ fn stream_round(
         return Err(RoundErr::Aborted);
     }
 
-    let status = resp.status().as_u16();
+    let status = resp.status;
     if !(200..300).contains(&status) {
         let mut body = String::new();
-        let _ = resp.body_mut().as_reader().take(MAX_ERROR_BODY as u64).read_to_string(&mut body);
+        let _ = (&mut resp.body).take(MAX_ERROR_BODY as u64).read_to_string(&mut body);
         if control.is_aborted() {
             return Err(RoundErr::Aborted);
         }
@@ -918,10 +928,10 @@ fn stream_round(
         return Err(RoundErr::Other(extract_http_error(&body, status)));
     }
 
-    let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let ctype = resp.header("content-type").unwrap_or("").to_ascii_lowercase();
 
     if !ctype.contains("text/event-stream") {
-        let raw = read_bounded_utf8(resp.body_mut().as_reader(), MAX_CHAT_RESPONSE_BYTES, "chat completion response")
+        let raw = read_bounded_utf8(&mut resp.body, MAX_CHAT_RESPONSE_BYTES, "chat completion response")
             .map_err(|e| if control.is_aborted() { RoundErr::Aborted } else { RoundErr::Other(e) })?;
         if control.is_aborted() {
             return Err(RoundErr::Aborted);
@@ -929,7 +939,7 @@ fn stream_round(
         return parse_plain_json_reply(&raw, on_event);
     }
 
-    let mut reader = BufReader::new(resp.body_mut().as_reader());
+    let mut reader = BufReader::new(resp.body);
     let mut line = String::new();
     let mut text = String::new();
     let mut calls_by_idx: BTreeMap<usize, PendingToolCall> = BTreeMap::new();
@@ -1297,8 +1307,9 @@ impl ThinkSplitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::TestHttpServer;
+    use crate::private_file::TempDir;
     use std::sync::Mutex;
-    use tempfile::TempDir;
 
     struct FakeStudio {
         reject_first_play: AtomicBool,
@@ -1370,49 +1381,37 @@ mod tests {
 
     #[test]
     fn agent_repairs_rejected_sound_and_plays_over_sse() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let handle = std::thread::spawn(move || {
             // 1. /v1/models discovery
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let models = json!({ "data": [{ "id": "inkling-2-mini", "meta": { "n_ctx": 32768 } }] });
-            let _ = req.respond(
-                tiny_http::Response::from_string(models.to_string())
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
-            );
+            req.respond(200, "application/json", models.to_string().as_bytes());
 
             // 2. Round 1: play with typo -> rejected immediately with zero sleep
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let sse1 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtoth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse1)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse1.as_bytes());
 
             // 3. Round 2: fixed play -> accepted (autoEvolve is false so returns immediately)
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let sse2 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")\\\",\\\"title\\\":\\\"Acid Test\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse2)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse2.as_bytes());
 
             // 4. Round 3: final concise commentary with <think> block
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let sse3 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"<think>Fixed typo.</think>Dropping Acid Test at 132 BPM.\"}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse3)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse3.as_bytes());
         });
 
         let dir = TempDir::new().unwrap();
@@ -1431,53 +1430,40 @@ mod tests {
 
     #[test]
     fn live_dj_play_holds_wakes_on_steer_and_evolves_in_one_tool_per_section() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let control = SessionControl::with_sleep_scale(0.05);
         let control_for_steer = control.clone();
 
         let handle = std::thread::spawn(move || {
             // 1. /v1/models
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let models = json!({ "data": [{ "id": "qa-dj", "meta": { "n_ctx": 32768 } }] });
-            let _ = req.respond(
-                tiny_http::Response::from_string(models.to_string())
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap()),
-            );
+            req.respond(200, "application/json", models.to_string().as_bytes());
 
             // 2. Round 1: play opening pattern (omit hold_bars; autoEvolve=true defaults to 16 bars!)
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let sse1 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Opening\\\",\\\"note\\\":\\\"Groove settling\\\"}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse1)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse1.as_bytes());
 
             // 3. Round 2: inspect tool result (must carry user_steer & userMessage) and play evolved acid pattern with hold_bars: 0
-            let mut req = server.recv().unwrap();
-            let mut body = String::new();
-            let _ = req.as_reader().read_to_string(&mut body);
+            let req = server.recv();
+            let body = String::from_utf8_lossy(&req.body).into_owned();
             assert!(body.contains("user_steer"), "play wake result should report user_steer: {body}");
             assert!(body.contains("more acid now"), "play wake result should carry steer prompt: {body}");
             let sse2 = concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"play\",\"arguments\":\"{\\\"code\\\":\\\"stack(s(\\\\\\\"bd*4\\\\\\\"), note(\\\\\\\"c2\\\\\\\").s(\\\\\\\"sawtooth\\\\\\\")).cpm(132/4)\\\",\\\"title\\\":\\\"Acid Lift\\\",\\\"transition\\\":\\\"blend\\\",\\\"hold_bars\\\":0}\"}}]}}]}\n\n",
                 "data: [DONE]\n\n"
             );
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse2)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse2.as_bytes());
 
             // 4. Round 3: wrap up
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let sse3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Dropped Acid Lift.\"}}]}\n\ndata: [DONE]\n\n";
-            let _ = req.respond(
-                tiny_http::Response::from_string(sse3)
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap()),
-            );
+            req.respond(200, "text/event-stream", sse3.as_bytes());
         });
 
         let dir = TempDir::new().unwrap();

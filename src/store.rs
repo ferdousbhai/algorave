@@ -1,15 +1,12 @@
 //! Atomic local persistence for saved user patterns and studio preferences.
 
+use crate::private_file::atomic_write;
+use crate::xdg;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SavedPattern {
@@ -99,7 +96,7 @@ pub struct Store {
 
 impl Store {
     pub fn open_default() -> Self {
-        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("algorave");
+        let base = xdg::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("algorave");
         Self { data_dir: base }
     }
 
@@ -275,30 +272,6 @@ impl PrefsWriter {
     }
 }
 
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{}.{}", std::process::id(), unix_millis(), seq));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|e| format!("create temp file {}: {e}", tmp.display()))?;
-    file.write_all(bytes).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("write temp file: {e}")
-    })?;
-    file.sync_all().ok();
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename {} -> {}: {e}", tmp.display(), path.display())
-    })
-}
-
 pub fn pattern_filename(title: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -326,7 +299,7 @@ fn unix_millis() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::private_file::TempDir;
 
     #[test]
     fn save_update_delete_and_restore_library_atomically() {

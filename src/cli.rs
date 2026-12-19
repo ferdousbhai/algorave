@@ -7,8 +7,9 @@ use crate::control::{DEFAULT_TIMEOUT, is_running, play_timeout, send_request, so
 use crate::model::ModelLocator;
 use crate::omarchy_agent::discover_default_omarchy_agent;
 use crate::presets::{catalog, format_presets_for_agent};
+use crate::private_file::atomic_write;
 use crate::skills::{SKILLS, find_skill, topic_list};
-use crate::store::{Store, atomic_write};
+use crate::store::Store;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, Read};
@@ -511,7 +512,7 @@ fn ensure_skill_in(home: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::private_file::TempDir;
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

@@ -48,7 +48,7 @@ pub fn socket_path() -> PathBuf {
     {
         return PathBuf::from(explicit);
     }
-    if let Some(runtime) = dirs::runtime_dir() {
+    if let Some(runtime) = crate::xdg::runtime_dir() {
         return runtime.join("algorave").join("control.sock");
     }
     let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
@@ -193,7 +193,7 @@ fn handle_client(mut stream: UnixStream, handler: RequestHandler) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::private_file::TempDir;
 
     #[test]
     fn control_server_roundtrips_json_and_cleans_up_socket() {

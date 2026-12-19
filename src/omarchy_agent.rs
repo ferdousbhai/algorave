@@ -85,7 +85,7 @@ impl DefaultOmarchyAgent {
 /// Discovers the configured Omarchy default agent (`ALGORAVE_DEFAULT_AGENT`, else
 /// `~/.config/omarchy/defaults/agent`) when installed and supported in headless streaming mode.
 pub fn discover_default_omarchy_agent() -> Option<DefaultOmarchyAgent> {
-    let home = dirs::home_dir()?;
+    let home = crate::xdg::home_dir()?;
     let explicit_agent = env::var("ALGORAVE_DEFAULT_AGENT").ok();
     let explicit_cmd = env::var("ALGORAVE_DEFAULT_AGENT_CMD").ok();
     discover_default_omarchy_agent_in(&home, explicit_agent.as_deref(), explicit_cmd.as_deref())
@@ -693,8 +693,8 @@ fn summarize_algorave_cmd(cmd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_file::TempDir;
     use std::os::unix::fs::PermissionsExt;
-    use tempfile::TempDir;
 
     #[test]
     fn discovers_default_omarchy_agent_and_skips_local_or_disabled() {

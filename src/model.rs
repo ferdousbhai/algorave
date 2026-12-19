@@ -8,24 +8,25 @@
 //!
 //! Decision-only servers (whose `/v1/models` `output_modalities` lack `text`/`chat`) are skipped.
 
+use crate::http;
+use crate::xdg;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
 const DEFAULT_URLS: &[&str] = &["http://127.0.0.1:9931/v1", "http://127.0.0.1:8080/v1"];
 const DISABLED_VALUES: &[&str] = &["none", "off", "false", "0", "disabled"];
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
-const SAMPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const LLM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
-const LLM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SAMPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const LLM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
+pub const LLM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 // Defensive memory bounds for local/proxy OpenAI JSON replies (matching MAX_SAMPLE_BYTES in samples.rs).
 pub const MAX_MODELS_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CHAT_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -124,7 +125,7 @@ pub struct ModelLocator {
 impl ModelLocator {
     pub fn from_env() -> Self {
         Self {
-            home: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
+            home: xdg::home_dir().unwrap_or_else(|| PathBuf::from("/")),
             omarchy_cmd: "omarchy-local-ai".to_string(),
             explicit_url: env::var("ALGORAVE_LLM_URL").ok(),
             explicit_model: env::var("ALGORAVE_LLM_MODEL").ok(),
@@ -366,18 +367,25 @@ fn probe_openai_server(
     want_model: Option<&str>,
 ) -> Result<DiscoveredModel, String> {
     let models_url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut req = llm_http_agent()
-        .get(&models_url)
-        .config()
-        .timeout_connect(Some(TCP_PROBE_TIMEOUT))
-        .timeout_global(Some(HTTP_PROBE_TIMEOUT))
-        .build()
-        .header("Accept", "application/json");
-    if let Some(key) = api_key.as_deref() {
-        req = req.header("Authorization", &format!("Bearer {key}"));
+    let auth_header = api_key.as_deref().map(|key| format!("Bearer {key}"));
+    let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+    if let Some(auth) = auth_header.as_deref() {
+        headers.push(("Authorization", auth));
     }
-    let mut resp = req.call().map_err(|e| e.to_string())?;
-    let body = read_bounded_utf8(resp.body_mut().as_reader(), MAX_MODELS_RESPONSE_BYTES, "/models response")?;
+    let resp = http::get_pooled(
+        &models_url,
+        &headers,
+        http::Timeouts {
+            connect: Some(TCP_PROBE_TIMEOUT),
+            read: Some(HTTP_PROBE_TIMEOUT),
+            write: Some(HTTP_PROBE_TIMEOUT),
+            deadline: Some(Instant::now() + HTTP_PROBE_TIMEOUT),
+        },
+        false,
+        MAX_MODELS_RESPONSE_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let body = String::from_utf8(resp.body).map_err(|e| format!("/models response is not valid UTF-8: {e}"))?;
 
     let payload: Value = serde_json::from_str(&body).map_err(|_| "invalid /models JSON".to_string())?;
     let items = payload
@@ -477,56 +485,6 @@ pub fn normalize_v1_url(raw: &str) -> String {
     if !after_scheme.contains('/') { format!("{with_scheme}/v1") } else { with_scheme }
 }
 
-/// Shared HTTP/TLS connection pool for loopback and tailnet LLM probes.
-/// Always bypasses system proxies so local/tailnet traffic and Bearer keys never leak.
-pub fn llm_http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .proxy(None)
-            .max_idle_connections(8)
-            .max_idle_connections_per_host(4)
-            .build()
-            .into()
-    })
-}
-
-/// Per-session HTTP/TLS agent for streaming LLM completions with instant socket shutdown.
-///
-/// Reuses keep-alive HTTP and rustls HTTPS connections across rounds in a session, splits
-/// connect (~10 s) and per-read idle timeouts (no global timeout killing active streams),
-/// bypasses system proxies, and supports immediate `TcpStream::shutdown(Shutdown::Both)`
-/// on both HTTP and HTTPS via `ureq::Agent::shutdown()`.
-pub fn new_cancelable_llm_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_resolve(Some(LLM_CONNECT_TIMEOUT))
-        .timeout_connect(Some(LLM_CONNECT_TIMEOUT))
-        .timeout_per_read(Some(LLM_IDLE_READ_TIMEOUT))
-        .timeout_per_write(Some(LLM_WRITE_TIMEOUT))
-        .max_idle_connections(4)
-        .max_idle_connections_per_host(2)
-        .build()
-        .into()
-}
-
-/// Shared HTTP/TLS connection pool for public CDN sample fetches (GitHub raw).
-/// Honors standard system proxy environment variables (`HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`).
-pub fn sample_http_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(SAMPLE_CONNECT_TIMEOUT))
-            .max_idle_connections(12)
-            .max_idle_connections_per_host(6)
-            .build()
-            .into()
-    })
-}
-
 fn valid_key(raw: &str) -> Option<String> {
     let t = raw.trim();
     (!t.is_empty() && !t.chars().any(char::is_control)).then(|| t.to_string())
@@ -545,8 +503,9 @@ fn read_json(path: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::TestHttpServer;
+    use crate::private_file::TempDir;
     use serde_json::json;
-    use tempfile::TempDir;
 
     #[test]
     fn normalizes_urls_to_v1() {
@@ -592,11 +551,11 @@ mod tests {
 
     #[test]
     fn probes_mock_openai_server_and_skips_decision_only() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let handle = std::thread::spawn(move || {
             for idx in 0..2 {
-                let req = server.recv().unwrap();
+                let req = server.recv();
                 let body = if idx == 0 {
                     json!({
                         "data": [{
@@ -613,9 +572,7 @@ mod tests {
                         }]
                     })
                 };
-                let resp = tiny_http::Response::from_string(body.to_string())
-                    .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
-                let _ = req.respond(resp);
+                req.respond(200, "application/json", body.to_string().as_bytes());
             }
         });
 
@@ -643,10 +600,10 @@ mod tests {
 
     #[test]
     fn probes_large_models_catalog_above_one_mib() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let handle = std::thread::spawn(move || {
-            let req = server.recv().unwrap();
+            let req = server.recv();
             let mut models = Vec::with_capacity(6_000);
             for idx in 0..6_000 {
                 models.push(json!({
@@ -658,9 +615,7 @@ mod tests {
             }
             let body = json!({ "data": models }).to_string();
             assert!(body.len() > 1_048_576, "test payload should exceed old 1 MiB cap");
-            let resp = tiny_http::Response::from_string(body)
-                .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
-            let _ = req.respond(resp);
+            req.respond(200, "application/json", body.as_bytes());
         });
 
         let dir = TempDir::new().unwrap();

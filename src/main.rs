@@ -4,14 +4,18 @@
 mod agent;
 mod cli;
 mod control;
+mod curl;
 mod engine;
+mod http;
 mod model;
 mod omarchy_agent;
 mod presets;
+mod private_file;
 mod samples;
 mod skills;
 mod store;
 mod ui;
+mod xdg;
 
 use omui::gtk::{self, prelude::*};
 

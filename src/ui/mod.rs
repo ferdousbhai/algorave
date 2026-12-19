@@ -14,8 +14,9 @@ use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, 
 use crate::presets::{
     LIVE_NUDGES, PresetPattern, VibeSuggestion, catalog, extract_beats_per_bar, extract_bpm, match_offline_preset,
 };
+use crate::private_file::atomic_write;
 use crate::skills::SKILLS;
-use crate::store::{DjBackend, PrefsWriter, SavedPattern, Store, StudioPrefs, atomic_write, pattern_filename};
+use crate::store::{DjBackend, PrefsWriter, SavedPattern, Store, StudioPrefs, pattern_filename};
 use editor::PatternEditor;
 use gtk::{gdk, glib, prelude::*};
 use omui::{
@@ -25,7 +26,8 @@ use omui::{
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use visualizer::Visualizer;
 
@@ -155,6 +157,60 @@ unsafe impl Sync for StudioExecutor {}
 
 thread_local! {
     static LIVE_STUDIOS: RefCell<std::collections::HashMap<usize, Weak<Studio>>> = RefCell::new(std::collections::HashMap::new());
+    static AGENT_STREAMS: RefCell<std::collections::HashMap<u64, Box<dyn FnMut() -> bool>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+static NEXT_AGENT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+struct MainEventSender<T: Send + 'static> {
+    id: u64,
+    tx: Option<mpsc::Sender<T>>,
+    scheduled: Arc<Mutex<bool>>,
+}
+
+impl<T: Send + 'static> MainEventSender<T> {
+    fn send(&self, item: T) {
+        if let Some(tx) = &self.tx
+            && tx.send(item).is_ok()
+        {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        let should_wake = {
+            let mut flag = self.scheduled.lock().unwrap_or_else(|e| e.into_inner());
+            if *flag {
+                false
+            } else {
+                *flag = true;
+                true
+            }
+        };
+        if should_wake {
+            let id = self.id;
+            glib::MainContext::default().invoke(move || drain_agent_stream(id));
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for MainEventSender<T> {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        self.wake();
+    }
+}
+
+fn drain_agent_stream(id: u64) {
+    let handler = AGENT_STREAMS.with(|map| map.borrow_mut().remove(&id));
+    if let Some(mut handler) = handler
+        && handler()
+    {
+        AGENT_STREAMS.with(|map| {
+            map.borrow_mut().insert(id, handler);
+        });
+    }
 }
 
 fn register_studio(studio: &Rc<Studio>) -> usize {
@@ -173,26 +229,26 @@ fn unregister_studio(key: usize) {
 
 fn with_studio_on_main<T: Send + 'static>(
     key: usize,
-    f: impl FnOnce(Rc<Studio>, async_channel::Sender<Result<T, String>>) + Send + 'static,
+    f: impl FnOnce(Rc<Studio>, mpsc::SyncSender<Result<T, String>>) + Send + 'static,
 ) -> Result<T, String> {
-    let (tx, rx) = async_channel::bounded(1);
+    let (tx, rx) = mpsc::sync_channel(1);
     glib::MainContext::default().invoke(move || {
         let studio = LIVE_STUDIOS.with(|map| map.borrow().get(&key).and_then(Weak::upgrade));
         match studio {
             Some(s) => f(s, tx),
             None => {
-                let _ = tx.send_blocking(Err("Algorave window is closed.".to_string()));
+                let _ = tx.send(Err("Algorave window is closed.".to_string()));
             }
         }
     });
-    rx.recv_blocking().map_err(|_| "Studio dropped before completing tool call.".to_string())?
+    rx.recv().map_err(|_| "Studio dropped before completing tool call.".to_string())?
 }
 
 impl ToolExecutor for StudioExecutor {
     fn state_snapshot(&self, clear_manual_edit: bool) -> Result<Value, String> {
         with_studio_on_main(self.studio_ptr, move |studio, tx| {
             let snap = studio.state_json_for_agent(clear_manual_edit);
-            let _ = tx.send_blocking(Ok(snap));
+            let _ = tx.send(Ok(snap));
         })
     }
 
@@ -1742,9 +1798,213 @@ impl Studio {
         let executor = StudioExecutor { studio_ptr: Rc::as_ptr(self) as usize };
         let algorave_bin = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("algorave"));
         let sock_path = socket_path();
-        let (tx, rx) = async_channel::unbounded::<(AgentEvent, Option<String>)>();
+        let (raw_tx, rx) = mpsc::channel::<(AgentEvent, Option<String>)>();
+        let stream_id = NEXT_AGENT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        let scheduled = Arc::new(Mutex::new(false));
+        let scheduled_drain = Arc::clone(&scheduled);
+        let tx = MainEventSender { id: stream_id, tx: Some(raw_tx), scheduled };
 
         let held = omui::hold();
+        let weak = Rc::downgrade(self);
+        let status_coalescer =
+            Rc::new(RefCell::new(SseStatusCoalescer::new(Duration::from_millis(SSE_STATUS_COALESCE_MS))));
+        let mut shown_thinking = false;
+        AGENT_STREAMS.with(|map| {
+            map.borrow_mut().insert(
+                stream_id,
+                Box::new(move || {
+                    let _keep_held = &held;
+                    {
+                        let mut flag = scheduled_drain.lock().unwrap_or_else(|e| e.into_inner());
+                        *flag = false;
+                    }
+                    loop {
+                        let (ev, new_session_id) = match rx.try_recv() {
+                            Ok(pair) => pair,
+                            Err(mpsc::TryRecvError::Empty) => return true,
+                            Err(mpsc::TryRecvError::Disconnected) => return false,
+                        };
+                        let Some(s) = weak.upgrade() else { return false };
+                        if s.state.borrow().agent_generation != my_gen {
+                            return false;
+                        }
+                        if let Some(sid) = new_session_id {
+                            s.state.borrow_mut().default_agent_session_id = Some(sid);
+                        }
+                        match ev {
+                            AgentEvent::Status(msg) => {
+                                s.cancel_sse_status_timer();
+                                status_coalescer.borrow_mut().clear_dirty();
+                                s.dj_status_label.set_label(&msg);
+                            }
+                            AgentEvent::ThinkingDelta(delta) => {
+                                if status_coalescer.borrow().is_empty() && !shown_thinking && !delta.trim().is_empty() {
+                                    shown_thinking = true;
+                                    s.dj_status_label.set_label(&omui::tr("Thinking…"));
+                                }
+                            }
+                            AgentEvent::TextDelta(delta) => {
+                                let now = Instant::now();
+                                let action = status_coalescer.borrow_mut().push_delta(&delta, now);
+                                match action {
+                                    CoalesceAction::Noop => {}
+                                    CoalesceAction::FlushNow(text) => {
+                                        s.cancel_sse_status_timer();
+                                        s.dj_status_label.set_label(&text);
+                                    }
+                                    CoalesceAction::Schedule(delay) => {
+                                        if s.sse_status_timer.borrow().is_none() {
+                                            let weak_timer = weak.clone();
+                                            let coalescer_timer = status_coalescer.clone();
+                                            let id = glib::timeout_add_local_once(delay, move || {
+                                                let Some(s) = weak_timer.upgrade() else { return };
+                                                s.sse_status_timer.borrow_mut().take();
+                                                if s.state.borrow().agent_generation != my_gen {
+                                                    return;
+                                                }
+                                                if let Some(text) =
+                                                    coalescer_timer.borrow_mut().take_dirty(Instant::now())
+                                                {
+                                                    s.dj_status_label.set_label(&text);
+                                                }
+                                            });
+                                            *s.sse_status_timer.borrow_mut() = Some(id);
+                                        }
+                                    }
+                                }
+                            }
+                            AgentEvent::ToolStart { summary } => {
+                                while count_children(&s.dj_tools_box) >= 2 {
+                                    if let Some(first) = s.dj_tools_box.first_child() {
+                                        s.dj_tools_box.remove(&first);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                let pill = gtk::Label::builder()
+                                    .label(&summary)
+                                    .css_classes(["tool-pill", "monospace"])
+                                    .build();
+                                s.dj_tools_box.append(&pill);
+                            }
+                            AgentEvent::ToolEnd { ok, summary } => {
+                                if let Some(last) = s.dj_tools_box.last_child() {
+                                    omui::set_class(&last, "ok", ok);
+                                    omui::set_class(&last, "err", !ok);
+                                    if let Some(lbl) = last.downcast_ref::<gtk::Label>() {
+                                        lbl.set_tooltip_text(Some(&summary));
+                                    }
+                                }
+                            }
+                            AgentEvent::SleepTick { remaining_secs, bars, note } => {
+                                s.cancel_sse_status_timer();
+                                status_coalescer.borrow_mut().reset();
+                                shown_thinking = false;
+                                s.dj_spinner.stop();
+                                s.dj_spinner.set_visible(false);
+                                s.next_change_btn.set_visible(true);
+                                s.dj_status_label.set_label(&format_sleep_status(
+                                    "Live DJ",
+                                    remaining_secs,
+                                    bars,
+                                    &note,
+                                ));
+                            }
+                            AgentEvent::SleepDone => {
+                                s.cancel_sse_status_timer();
+                                status_coalescer.borrow_mut().reset();
+                                shown_thinking = false;
+                                s.next_change_btn.set_visible(false);
+                                s.dj_spinner.set_visible(true);
+                                s.dj_spinner.start();
+                                s.dj_status_label.set_label(&omui::tr("Planning next transition…"));
+                            }
+                            AgentEvent::HistoryUpdate(history) => {
+                                s.state.borrow_mut().agent_history = history;
+                            }
+                            AgentEvent::ModelUnavailable(reason) => {
+                                s.cancel_sse_status_timer();
+                                {
+                                    let mut st = s.state.borrow_mut();
+                                    st.agent_running = false;
+                                    st.agent_control = None;
+                                    if st.prefs.dj_backend != DjBackend::Cloud {
+                                        st.model = None;
+                                        st.model_error = Some(reason);
+                                    } else {
+                                        st.default_agent = None;
+                                    }
+                                }
+                                s.next_change_btn.set_visible(false);
+                                s.dj_spinner.set_visible(false);
+                                s.dj_spinner.stop();
+                                s.send_button.set_label(&omui::tr("Compose"));
+                                s.update_model_badge();
+                                if !quiet_auto {
+                                    s.play_offline_fallback(&prompt_for_fallback, false);
+                                }
+                                return false;
+                            }
+                            AgentEvent::Done { reply, model, history } => {
+                                s.cancel_sse_status_timer();
+                                {
+                                    let mut st = s.state.borrow_mut();
+                                    st.agent_running = false;
+                                    st.agent_control = None;
+                                    st.agent_history = history;
+                                }
+                                s.next_change_btn.set_visible(false);
+                                s.dj_spinner.set_visible(false);
+                                s.dj_spinner.stop();
+                                s.send_button.set_label(&omui::tr("Compose"));
+                                let text = if reply.trim().is_empty() {
+                                    omui::trf("Set updated by {}", &[&model])
+                                } else {
+                                    reply.replace('\n', " ")
+                                };
+                                s.dj_status_label.set_label(&text);
+                                s.refresh_model_async();
+                                return false;
+                            }
+                            AgentEvent::Aborted => {
+                                s.cancel_sse_status_timer();
+                                {
+                                    let mut st = s.state.borrow_mut();
+                                    st.agent_running = false;
+                                    st.agent_control = None;
+                                }
+                                s.next_change_btn.set_visible(false);
+                                s.dj_spinner.set_visible(false);
+                                s.dj_spinner.stop();
+                                s.send_button.set_label(&omui::tr("Compose"));
+                                s.dj_status_label.set_label(&omui::tr("Cancelled."));
+                                return false;
+                            }
+                            AgentEvent::Error(err) => {
+                                s.cancel_sse_status_timer();
+                                {
+                                    let mut st = s.state.borrow_mut();
+                                    st.agent_running = false;
+                                    st.agent_control = None;
+                                }
+                                s.next_change_btn.set_visible(false);
+                                s.dj_spinner.set_visible(false);
+                                s.dj_spinner.stop();
+                                s.send_button.set_label(&omui::tr("Compose"));
+                                s.dj_status_label.set_label(&err);
+                                if !quiet_auto {
+                                    s.error_banner.set_title(&err);
+                                    s.error_banner.set_revealed(true);
+                                }
+                                s.refresh_model_async();
+                                return false;
+                            }
+                        }
+                    }
+                }),
+            );
+        });
+
         std::thread::spawn(move || {
             let try_cloud_reason = if backend == DjBackend::Cloud {
                 Some("No default Omarchy cloud agent configured.".to_string())
@@ -1754,12 +2014,12 @@ impl Studio {
                     if let AgentEvent::ModelUnavailable(reason) = ev {
                         local_unavailable = Some(reason);
                     } else {
-                        let _ = tx.send_blocking((ev, None));
+                        tx.send((ev, None));
                     }
                 });
                 match local_unavailable {
                     Some(reason) if backend == DjBackend::Local => {
-                        let _ = tx.send_blocking((AgentEvent::ModelUnavailable(reason), None));
+                        tx.send((AgentEvent::ModelUnavailable(reason), None));
                         return;
                     }
                     other => other,
@@ -1768,7 +2028,7 @@ impl Studio {
 
             if let Some(reason) = try_cloud_reason {
                 if control.is_aborted() {
-                    let _ = tx.send_blocking((AgentEvent::Aborted, None));
+                    tx.send((AgentEvent::Aborted, None));
                     return;
                 }
                 if let Some(fallback) = discover_default_omarchy_agent() {
@@ -1782,203 +2042,23 @@ impl Studio {
                         prior_session_id.as_deref(),
                         &control,
                         &mut |ev| {
-                            let _ = tx.send_blocking((ev, None));
+                            tx.send((ev, None));
                         },
                     ) {
                         Ok(res) => {
-                            let _ = tx.send_blocking((
-                                AgentEvent::Done { reply: res.reply, model: display, history },
-                                res.session_id,
-                            ));
+                            tx.send((AgentEvent::Done { reply: res.reply, model: display, history }, res.session_id));
                         }
                         Err(err) if err == "aborted" || control.is_aborted() => {
-                            let _ = tx.send_blocking((AgentEvent::Aborted, None));
+                            tx.send((AgentEvent::Aborted, None));
                         }
                         Err(err) => {
-                            let _ = tx.send_blocking((AgentEvent::Error(err), None));
+                            tx.send((AgentEvent::Error(err), None));
                         }
                     }
                 } else {
-                    let _ = tx.send_blocking((AgentEvent::ModelUnavailable(reason), None));
+                    tx.send((AgentEvent::ModelUnavailable(reason), None));
                 }
             }
-        });
-
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let status_coalescer =
-                Rc::new(RefCell::new(SseStatusCoalescer::new(Duration::from_millis(SSE_STATUS_COALESCE_MS))));
-            let mut shown_thinking = false;
-            while let Ok((ev, new_session_id)) = rx.recv().await {
-                let Some(s) = weak.upgrade() else { break };
-                if s.state.borrow().agent_generation != my_gen {
-                    break;
-                }
-                if let Some(sid) = new_session_id {
-                    s.state.borrow_mut().default_agent_session_id = Some(sid);
-                }
-                match ev {
-                    AgentEvent::Status(msg) => {
-                        s.cancel_sse_status_timer();
-                        status_coalescer.borrow_mut().clear_dirty();
-                        s.dj_status_label.set_label(&msg);
-                    }
-                    AgentEvent::ThinkingDelta(delta) => {
-                        if status_coalescer.borrow().is_empty() && !shown_thinking && !delta.trim().is_empty() {
-                            shown_thinking = true;
-                            s.dj_status_label.set_label(&omui::tr("Thinking…"));
-                        }
-                    }
-                    AgentEvent::TextDelta(delta) => {
-                        let now = Instant::now();
-                        let action = status_coalescer.borrow_mut().push_delta(&delta, now);
-                        match action {
-                            CoalesceAction::Noop => {}
-                            CoalesceAction::FlushNow(text) => {
-                                s.cancel_sse_status_timer();
-                                s.dj_status_label.set_label(&text);
-                            }
-                            CoalesceAction::Schedule(delay) => {
-                                if s.sse_status_timer.borrow().is_none() {
-                                    let weak_timer = weak.clone();
-                                    let coalescer_timer = status_coalescer.clone();
-                                    let id = glib::timeout_add_local_once(delay, move || {
-                                        let Some(s) = weak_timer.upgrade() else { return };
-                                        s.sse_status_timer.borrow_mut().take();
-                                        if s.state.borrow().agent_generation != my_gen {
-                                            return;
-                                        }
-                                        if let Some(text) = coalescer_timer.borrow_mut().take_dirty(Instant::now()) {
-                                            s.dj_status_label.set_label(&text);
-                                        }
-                                    });
-                                    *s.sse_status_timer.borrow_mut() = Some(id);
-                                }
-                            }
-                        }
-                    }
-                    AgentEvent::ToolStart { summary } => {
-                        while count_children(&s.dj_tools_box) >= 2 {
-                            if let Some(first) = s.dj_tools_box.first_child() {
-                                s.dj_tools_box.remove(&first);
-                            } else {
-                                break;
-                            }
-                        }
-                        let pill =
-                            gtk::Label::builder().label(&summary).css_classes(["tool-pill", "monospace"]).build();
-                        s.dj_tools_box.append(&pill);
-                    }
-                    AgentEvent::ToolEnd { ok, summary } => {
-                        if let Some(last) = s.dj_tools_box.last_child() {
-                            omui::set_class(&last, "ok", ok);
-                            omui::set_class(&last, "err", !ok);
-                            if let Some(lbl) = last.downcast_ref::<gtk::Label>() {
-                                lbl.set_tooltip_text(Some(&summary));
-                            }
-                        }
-                    }
-                    AgentEvent::SleepTick { remaining_secs, bars, note } => {
-                        s.cancel_sse_status_timer();
-                        status_coalescer.borrow_mut().reset();
-                        shown_thinking = false;
-                        s.dj_spinner.stop();
-                        s.dj_spinner.set_visible(false);
-                        s.next_change_btn.set_visible(true);
-                        s.dj_status_label.set_label(&format_sleep_status("Live DJ", remaining_secs, bars, &note));
-                    }
-                    AgentEvent::SleepDone => {
-                        s.cancel_sse_status_timer();
-                        status_coalescer.borrow_mut().reset();
-                        shown_thinking = false;
-                        s.next_change_btn.set_visible(false);
-                        s.dj_spinner.set_visible(true);
-                        s.dj_spinner.start();
-                        s.dj_status_label.set_label(&omui::tr("Planning next transition…"));
-                    }
-                    AgentEvent::HistoryUpdate(history) => {
-                        s.state.borrow_mut().agent_history = history;
-                    }
-                    AgentEvent::ModelUnavailable(reason) => {
-                        s.cancel_sse_status_timer();
-                        {
-                            let mut st = s.state.borrow_mut();
-                            st.agent_running = false;
-                            st.agent_control = None;
-                            if st.prefs.dj_backend != DjBackend::Cloud {
-                                st.model = None;
-                                st.model_error = Some(reason);
-                            } else {
-                                st.default_agent = None;
-                            }
-                        }
-                        s.next_change_btn.set_visible(false);
-                        s.dj_spinner.set_visible(false);
-                        s.dj_spinner.stop();
-                        s.send_button.set_label(&omui::tr("Compose"));
-                        s.update_model_badge();
-                        if !quiet_auto {
-                            s.play_offline_fallback(&prompt_for_fallback, false);
-                        }
-                        break;
-                    }
-                    AgentEvent::Done { reply, model, history } => {
-                        s.cancel_sse_status_timer();
-                        {
-                            let mut st = s.state.borrow_mut();
-                            st.agent_running = false;
-                            st.agent_control = None;
-                            st.agent_history = history;
-                        }
-                        s.next_change_btn.set_visible(false);
-                        s.dj_spinner.set_visible(false);
-                        s.dj_spinner.stop();
-                        s.send_button.set_label(&omui::tr("Compose"));
-                        let text = if reply.trim().is_empty() {
-                            omui::trf("Set updated by {}", &[&model])
-                        } else {
-                            reply.replace('\n', " ")
-                        };
-                        s.dj_status_label.set_label(&text);
-                        s.refresh_model_async();
-                        break;
-                    }
-                    AgentEvent::Aborted => {
-                        s.cancel_sse_status_timer();
-                        {
-                            let mut st = s.state.borrow_mut();
-                            st.agent_running = false;
-                            st.agent_control = None;
-                        }
-                        s.next_change_btn.set_visible(false);
-                        s.dj_spinner.set_visible(false);
-                        s.dj_spinner.stop();
-                        s.send_button.set_label(&omui::tr("Compose"));
-                        s.dj_status_label.set_label(&omui::tr("Cancelled."));
-                        break;
-                    }
-                    AgentEvent::Error(err) => {
-                        s.cancel_sse_status_timer();
-                        {
-                            let mut st = s.state.borrow_mut();
-                            st.agent_running = false;
-                            st.agent_control = None;
-                        }
-                        s.next_change_btn.set_visible(false);
-                        s.dj_spinner.set_visible(false);
-                        s.dj_spinner.stop();
-                        s.send_button.set_label(&omui::tr("Compose"));
-                        s.dj_status_label.set_label(&err);
-                        if !quiet_auto {
-                            s.error_banner.set_title(&err);
-                            s.error_banner.set_revealed(true);
-                        }
-                        s.refresh_model_async();
-                        break;
-                    }
-                }
-            }
-            drop(held);
         });
     }
 
@@ -2035,21 +2115,21 @@ impl Studio {
         title: Option<String>,
         transition: TransitionKind,
         cycles: Option<u32>,
-        tx: async_channel::Sender<Result<(String, Value), String>>,
+        tx: mpsc::SyncSender<Result<(String, Value), String>>,
     ) {
         let weak = Rc::downgrade(self);
         self.engine.validate_and_play(&code, transition, cycles, move |res| {
             let Some(s) = weak.upgrade() else {
-                let _ = tx.send_blocking(Err("Window closed.".to_string()));
+                let _ = tx.send(Err("Window closed.".to_string()));
                 return;
             };
             match res {
                 Err(err) => {
-                    let _ = tx.send_blocking(Err(format!("Playback failed: {err}")));
+                    let _ = tx.send(Err(format!("Playback failed: {err}")));
                 }
                 Ok(ValidateAndPlayOutcome::Rejected(problems)) => {
                     let msg = format!("Pattern rejected — fix these and call play again:\n- {}", problems.join("\n- "));
-                    let _ = tx.send_blocking(Err(msg));
+                    let _ = tx.send(Err(msg));
                 }
                 Ok(ValidateAndPlayOutcome::Played(conf)) => {
                     let final_title = title.unwrap_or_else(|| s.title_entry.text().to_string());
@@ -2067,7 +2147,7 @@ impl Studio {
                     s.refresh_bpm_badge();
                     s.refresh_transport_buttons();
                     let state = s.state_json_for_agent(false);
-                    let _ = tx.send_blocking(Ok((format!("Playing \"{final_title}\"."), state)));
+                    let _ = tx.send(Ok((format!("Playing \"{final_title}\"."), state)));
                 }
             }
         });
@@ -2201,7 +2281,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
     let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
     match cmd {
         "state" => with_studio_on_main(studio_key, |studio, tx| {
-            let _ = tx.send_blocking(Ok(studio.state_json_for_agent(true)));
+            let _ = tx.send(Ok(studio.state_json_for_agent(true)));
         }),
         "validate" => {
             let code = req
@@ -2214,10 +2294,10 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             with_studio_on_main(studio_key, move |studio, tx| {
                 studio.engine.validate(&code, move |res| match res {
                     Ok(problems) => {
-                        let _ = tx.send_blocking(Ok(json!({ "valid": problems.is_empty(), "problems": problems })));
+                        let _ = tx.send(Ok(json!({ "valid": problems.is_empty(), "problems": problems })));
                     }
                     Err(e) => {
-                        let _ = tx.send_blocking(Err(e));
+                        let _ = tx.send(Err(e));
                     }
                 });
             })
@@ -2241,7 +2321,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
         }
         "sleep" => {
             let pre_state = with_studio_on_main(studio_key, |studio, tx| {
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(false)));
+                let _ = tx.send(Ok(studio.state_json_for_agent(false)));
             })?;
             if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
                 return Err(
@@ -2261,7 +2341,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                     old.abort();
                 }
                 studio.next_change_btn.set_visible(true);
-                let _ = tx.send_blocking(Ok(()));
+                let _ = tx.send(Ok(()));
             });
 
             let note_tick = note.clone();
@@ -2278,7 +2358,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             let post_state = with_studio_on_main(studio_key, |studio, tx| {
                 studio.state.borrow_mut().external_sleep_control = None;
                 studio.next_change_btn.set_visible(false);
-                let _ = tx.send_blocking(Ok(studio.state_json_for_agent(true)));
+                let _ = tx.send(Ok(studio.state_json_for_agent(true)));
             })
             .unwrap_or(pre_state);
 
@@ -2296,7 +2376,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
         }
         "stop" => with_studio_on_main(studio_key, |studio, tx| {
             studio.stop_playback();
-            let _ = tx.send_blocking(Ok(json!({ "message": "Stopped playback." })));
+            let _ = tx.send(Ok(json!({ "message": "Stopped playback." })));
         }),
         other => Err(format!("unknown control command \"{other}\"")),
     }

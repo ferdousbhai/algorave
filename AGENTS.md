@@ -18,6 +18,10 @@ Native Omarchy live-coding algorave studio built with Rust (edition 2024), plain
 | `src/agent.rs` | Pure-Rust streaming SSE `/chat/completions` live DJ agent with a single minimalist `play` tool (validate + play/crossfade + optional real-time musical hold), live state stamping, `SessionControl` wake/steer synchronization, Inkling `reasoning_effort` calibration, `<think>` splitting, and long-session context compaction. |
 | `src/samples.rs` | `algorave://app/` asset & sample server with strict path sanitization and atomic disk caching under `$XDG_CACHE_HOME/algorave/samples/`. |
 | `src/engine.rs` | Hidden `webkit6::WebView` Strudel audio host (`register_uri_scheme_as_secure`, `media_playback_requires_user_gesture = false`) + silent deterministic fake under `--features qa`. |
+| `src/curl.rs` | System `libcurl` (`libcurl.so.4`) TLS transport with certificate verification and cross-thread socket abort (`CURLOPT_SOCKOPTFUNCTION`). |
+| `src/http.rs` | Self-contained HTTP/1.1 streaming & keep-alive pooled client (with redirect handling, `Abort` socket shutdown, and loopback test server). |
+| `src/xdg.rs` | Freedesktop XDG user directory resolution (`HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_RUNTIME_DIR`). |
+| `src/private_file.rs` | Owner-private atomic file writes (`O_CREAT\|O_EXCL`, mode `0600`) and RAII test `TempDir`. |
 | `src/store.rs` | Atomic JSON persistence for saved patterns (`library.json`) and studio settings (`session.json`). |
 | `src/ui/` | Native GTK 4 + `omui` studio (`mod.rs`), Cairo FFT/waveform visualizer (`visualizer.rs`), and syntax/beat-highlighted Strudel editor (`editor.rs`). |
 | `src/i18n/en.json` | Complete UI string catalog verified by `omui::i18n::CatalogCheck`. |
@@ -31,10 +35,11 @@ bin/check
 ```
 
 Runs:
-1. `engine/` TypeScript typecheck + Vitest real-engine suite (verifies every preset and every `src/skills/genres.md` blueprint against `@strudel/core` + `data/manifests/`).
-2. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
-3. `cargo test` (unit tests, mock SSE agent tests, sample cache tests, `CatalogCheck`, shortcut parity).
-4. `dev/qa.sh` (headless Broadway GTK 4 QA with `WEBKIT_DISABLE_DMABUF_RENDERER=1`, zero sound, zero desktop windows).
+1. `Cargo.lock` external-crate budget and banned-crate check.
+2. `engine/` TypeScript typecheck + Vitest real-engine suite (verifies every preset and every `src/skills/genres.md` blueprint against `@strudel/core` + `data/manifests/`).
+3. `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+4. `cargo test` (unit tests, mock SSE agent tests, sample cache tests, `CatalogCheck`, shortcut parity).
+5. `dev/qa.sh` (headless Broadway GTK 4 QA with `WEBKIT_DISABLE_DMABUF_RENDERER=1`, zero sound, zero desktop windows).
 
 ## Invariants
 

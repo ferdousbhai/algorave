@@ -6,14 +6,15 @@
 //! Individual WAV/MP3/FLAC samples are fetched on demand from commit-pinned GitHub URLs and
 //! cached atomically in `$XDG_CACHE_HOME/algorave/samples/`.
 
-use crate::model::{llm_http_agent, sample_http_agent};
-use crate::store::atomic_write;
+use crate::http;
+use crate::model::SAMPLE_CONNECT_TIMEOUT;
+use crate::private_file::atomic_write;
+use crate::xdg;
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ORIGIN: &str = "algorave://app";
 
@@ -101,7 +102,7 @@ pub struct SampleCache {
 
 impl SampleCache {
     pub fn open_default() -> Self {
-        let root = dirs::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("algorave").join("samples");
+        let root = xdg::cache_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("algorave").join("samples");
         let offline_only = std::env::var("ALGORAVE_OFFLINE_SAMPLES").is_ok_and(|v| v == "1");
         Self {
             cache_root: root,
@@ -223,42 +224,44 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 fn fetch_sample_bytes(url: &str, label: &str) -> Result<Vec<u8>, String> {
-    let agent = if is_loopback_url(url) { llm_http_agent() } else { sample_http_agent() };
+    let use_proxy = !is_loopback_url(url);
     let mut last_err = String::new();
     for attempt in 0..=SAMPLE_FETCH_RETRIES {
-        let req = agent.get(url).config().timeout_global(Some(SAMPLE_FETCH_TIMEOUT)).build();
-        match req.call() {
-            Ok(mut resp) => {
-                let status = resp.status().as_u16();
+        let deadline = Instant::now() + SAMPLE_FETCH_TIMEOUT;
+        match http::get_pooled(
+            url,
+            &[],
+            http::Timeouts {
+                connect: Some(SAMPLE_CONNECT_TIMEOUT),
+                read: Some(SAMPLE_FETCH_TIMEOUT),
+                write: Some(SAMPLE_CONNECT_TIMEOUT),
+                deadline: Some(deadline),
+            },
+            use_proxy,
+            MAX_SAMPLE_BYTES,
+        ) {
+            Ok(resp) => {
+                let status = resp.status;
                 if status == 200 {
-                    let mut bytes = Vec::new();
-                    match resp.body_mut().as_reader().take(MAX_SAMPLE_BYTES + 1).read_to_end(&mut bytes) {
-                        Ok(_) if bytes.len() as u64 > MAX_SAMPLE_BYTES => {
-                            return Err("Sample exceeds size limit.".to_string());
-                        }
-                        Ok(_) => return Ok(bytes),
-                        Err(e) => {
-                            last_err = format!("Read sample {label}: {e}");
-                        }
-                    }
-                } else {
-                    last_err = format!("Upstream returned HTTP {status} for {label}");
-                    let retryable = status == 429 || (500..600).contains(&status);
-                    if !retryable || attempt == SAMPLE_FETCH_RETRIES {
-                        return Err(last_err);
-                    }
-                    let delay = resp
-                        .headers()
-                        .get("retry-after")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
-                        .unwrap_or_else(|| Duration::from_millis(200 * (attempt as u64 + 1)));
-                    std::thread::sleep(delay);
-                    continue;
+                    return Ok(resp.body);
                 }
+                last_err = format!("Upstream returned HTTP {status} for {label}");
+                let retryable = status == 429 || (500..600).contains(&status);
+                if !retryable || attempt == SAMPLE_FETCH_RETRIES {
+                    return Err(last_err);
+                }
+                let delay = resp
+                    .header("retry-after")
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+                    .unwrap_or_else(|| Duration::from_millis(200 * (attempt as u64 + 1)));
+                std::thread::sleep(delay);
+                continue;
             }
             Err(e) => {
+                if e.to_string().contains("exceeded") {
+                    return Err("Sample exceeds size limit.".to_string());
+                }
                 last_err = format!("Failed fetching sample {label}: {e}");
             }
         }
@@ -343,7 +346,8 @@ fn percent_encode_segment(seg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use crate::http::TestHttpServer;
+    use crate::private_file::TempDir;
 
     #[test]
     fn serves_embedded_engine_and_manifests_offline() {
@@ -375,12 +379,10 @@ mod tests {
 
     #[test]
     fn fetches_once_and_caches_sample_to_disk() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let handle = std::thread::spawn(move || {
-            let req = server.recv().unwrap();
-            let resp = tiny_http::Response::from_data(b"RIFFWAVEFAKE".to_vec());
-            let _ = req.respond(resp);
+            server.recv().respond(200, "audio/wav", b"RIFFWAVEFAKE");
         });
 
         let dir = TempDir::new().unwrap();
@@ -402,13 +404,13 @@ mod tests {
 
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let addr = server.server_addr().to_ip().unwrap();
+        let server = TestHttpServer::new();
+        let addr = server.addr();
         let handle = std::thread::spawn(move || {
-            while let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(300)) {
+            while let Some(req) = server.recv_timeout(Duration::from_millis(300)) {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(60));
-                let _ = req.respond(tiny_http::Response::from_data(b"SINGLEFLIGHT".to_vec()));
+                req.respond(200, "audio/wav", b"SINGLEFLIGHT");
             }
         });
 
