@@ -104,7 +104,7 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        inlineDynamicImports: true,
+        codeSplitting: false,
         entryFileNames: "engine.js",
         chunkFileNames: "[name].js",
         assetFileNames: "[name][extname]",
