@@ -44,7 +44,7 @@ Pass `--with-skill` (or run `algorave skill install`) to register the optional c
 
 ## Build from Source
 
-Requires Rust, GTK 4 (`gtk4`), WebKitGTK 6 (`webkitgtk-6.0`), and `glib2`.
+Requires Rust, GTK 4 (`gtk4`), WebKitGTK 6 (`webkitgtk-6.0`), `glib2`, and `curl`.
 
 ```sh
 cargo build --release
