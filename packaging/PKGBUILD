@@ -1,5 +1,5 @@
 pkgname=algorave
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="Native Omarchy live-coding algorave studio with Strudel Web Audio and a continuous local AI DJ"
 arch=('x86_64' 'aarch64')
