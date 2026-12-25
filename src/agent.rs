@@ -23,6 +23,7 @@ const MAX_ERROR_BODY: usize = 16 * 1024;
 pub const DEFAULT_SLEEP_BARS: u32 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub enum WakeReason {
     Elapsed,
     UserNext,
