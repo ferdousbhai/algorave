@@ -570,7 +570,6 @@ public final class EngineAssetServer: @unchecked Sendable {
         let head = "HTTP/1.1 \(status) \(reason)\r\n"
             + "Content-Type: \(mime)\r\n"
             + "Content-Length: \(body.count)\r\n"
-            + "Access-Control-Allow-Origin: *\r\n"
             + "Connection: close\r\n\r\n"
         var payload = Data(head.utf8)
         if !headOnly {

@@ -190,7 +190,9 @@ impl<T: Send + 'static> MainEventSender<T> {
         };
         if should_wake {
             let id = self.id;
-            glib::MainContext::default().invoke(move || drain_agent_stream(id));
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
+                drain_agent_stream(id);
+            });
         }
     }
 }
@@ -232,7 +234,7 @@ fn with_studio_on_main<T: Send + 'static>(
     f: impl FnOnce(Rc<Studio>, mpsc::SyncSender<Result<T, String>>) + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = mpsc::sync_channel(1);
-    glib::MainContext::default().invoke(move || {
+    glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
         let studio = LIVE_STUDIOS.with(|map| map.borrow().get(&key).and_then(Weak::upgrade));
         match studio {
             Some(s) => f(s, tx),
@@ -2349,7 +2351,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             let (slept_secs, wake) = ctrl.wait_for(target_secs, |rem| {
                 let status_text = format_sleep_status("External DJ", rem, resolved_bars, &note_tick);
                 let expected = ctrl_tick.clone();
-                glib::MainContext::default().invoke(move || {
+                glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
                     if let Some(s) = LIVE_STUDIOS.with(|m| m.borrow().get(&studio_key).and_then(Weak::upgrade))
                         && s.state
                             .borrow()

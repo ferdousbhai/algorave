@@ -868,6 +868,25 @@ fn parse_dj_args(args: &[String]) -> Result<DjArgs, String> {
                 history_file = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--" => {
+                i += 1;
+                if i < args.len() {
+                    if prompt_arg.is_some() {
+                        return Err(format!(
+                            "unexpected argument {:?} (quote prompt as one argument or pipe via `-`). Try: algorave dj \"dark berlin techno\"",
+                            args[i]
+                        ));
+                    }
+                    prompt_arg = Some(args[i].clone());
+                    i += 1;
+                }
+                if i < args.len() {
+                    return Err(format!(
+                        "unexpected argument {:?} (quote prompt as one argument or pipe via `-`). Try: algorave dj \"dark berlin techno\"",
+                        args[i]
+                    ));
+                }
+            }
             "-" if prompt_arg.is_none() => {
                 prompt_arg = Some("-".to_string());
                 i += 1;
@@ -1578,6 +1597,11 @@ mod tests {
 
         let bad = parse_dj_args(&args(&["--backend", "mars", "acid"])).unwrap_err();
         assert!(bad.contains("Try: algorave dj"));
+
+        // `--` stops flag parsing so hyphen-prefixed prompts like "-5 BPM, darker bass" work.
+        let dash_prompt = parse_dj_args(&args(&["--once", "--", "-5 BPM, darker bass"])).unwrap();
+        assert!(dash_prompt.once);
+        assert_eq!(dash_prompt.prompt_arg.as_deref(), Some("-5 BPM, darker bass"));
 
         // Offline preset fallback plays the matching preset over the control socket.
         let dir = TempDir::new().unwrap();

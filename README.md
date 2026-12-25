@@ -18,10 +18,11 @@ On Apple Silicon macOS (macOS 15+):
 curl -fsSL https://ferdousbhai.com/algorave/install.sh | bash
 ```
 
-Or via Homebrew Cask (`packaging/homebrew/algorave.rb`):
+Or via Homebrew Cask (stamped per release):
 
 ```sh
-brew install --cask packaging/homebrew/algorave.rb
+curl -fsSLO https://github.com/ferdousbhai/algorave/releases/latest/download/algorave.rb
+brew install --cask ./algorave.rb
 ```
 
 Pass `--with-skill` (or run `algorave skill install`) to register the optional coding-agent skill for Antigravity, Claude Code, Codex, and Ghost.

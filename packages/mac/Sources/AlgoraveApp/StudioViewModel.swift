@@ -606,7 +606,9 @@ final class StudioViewModel: ObservableObject {
         if let sid = djSessionID {
             args += ["--session-id", sid]
         }
-        args.append(prompt)
+        // Pass prompt via stdin (`-`) so hyphen-prefixed prompts (e.g. "-5 BPM, darker")
+        // are never parsed as flags and user prompts never appear in process argv.
+        args.append("-")
 
         let proc = Process()
         proc.executableURL = helper
@@ -618,16 +620,21 @@ final class StudioViewModel: ObservableObject {
         env["PATH"] = (extraPaths + [existingPath]).joined(separator: ":")
         proc.environment = env
 
+        let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
+        proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = stderrPipe
         self.djProcess = proc
+
+        let promptData = Data(prompt.utf8)
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try proc.run()
             } catch {
+                try? stdinPipe.fileHandleForWriting.close()
                 Task { @MainActor [weak self] in
                     guard let self, self.djGeneration == myGen else { return }
                     self.djRunning = false
@@ -637,6 +644,27 @@ final class StudioViewModel: ObservableObject {
                     }
                 }
                 return
+            }
+
+            // Deliver prompt on stdin and close write end immediately so the child sees EOF.
+            DispatchQueue.global(qos: .userInitiated).async {
+                if !promptData.isEmpty {
+                    try? stdinPipe.fileHandleForWriting.write(contentsOf: promptData)
+                }
+                try? stdinPipe.fileHandleForWriting.close()
+            }
+
+            // Drain stderr concurrently so verbose stderr never fills the pipe buffer and deadlocks stdout.
+            let stderrGroup = DispatchGroup()
+            let stderrLock = NSLock()
+            var stderrCollected = Data()
+            stderrGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                stderrLock.lock()
+                stderrCollected = data
+                stderrLock.unlock()
+                stderrGroup.leave()
             }
 
             let handle = stdoutPipe.fileHandleForReading
@@ -658,7 +686,10 @@ final class StudioViewModel: ObservableObject {
             }
 
             proc.waitUntilExit()
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrGroup.wait()
+            stderrLock.lock()
+            let errData = stderrCollected
+            stderrLock.unlock()
             let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             Task { @MainActor [weak self] in
                 guard let self, self.djGeneration == myGen else { return }

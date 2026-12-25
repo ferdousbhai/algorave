@@ -31,7 +31,7 @@ struct SchemeReplyToken(Option<u64>);
 impl SchemeReplyToken {
     fn finish(mut self, res: Result<crate::samples::AssetResponse, String>) {
         if let Some(id) = self.0.take() {
-            glib::MainContext::default().invoke(move || {
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
                 let req = PENDING_SCHEME_REQS.with(|m| m.borrow_mut().remove(&id));
                 if let Some(req) = req {
                     match res {
@@ -50,7 +50,7 @@ impl SchemeReplyToken {
 impl Drop for SchemeReplyToken {
     fn drop(&mut self) {
         if let Some(id) = self.0.take() {
-            glib::MainContext::default().invoke(move || {
+            glib::MainContext::default().invoke_with_priority(glib::Priority::DEFAULT, move || {
                 let req = PENDING_SCHEME_REQS.with(|m| m.borrow_mut().remove(&id));
                 if let Some(req) = req {
                     let mut err = glib::Error::new(gio::IOErrorEnum::Failed, "Asset loader cancelled");

@@ -123,9 +123,16 @@ jobs:
           chmod 0755 dist/install.sh
 
           mac_sha="$(sha256sum dist/algorave-macos-arm64.tar.gz | awk '{print $1}')"
-          sed -e "s|__SHA256_MACOS_ARM64__|${mac_sha}|g" packaging/homebrew/algorave.rb > dist/algorave.rb
+          sed \
+            -e "s|^  version \".*\"|  version \"${ver}\"|" \
+            -e "s|__SHA256_MACOS_ARM64__|${mac_sha}|g" \
+            packaging/homebrew/algorave.rb > dist/algorave.rb
           if grep -q '__SHA256_' dist/algorave.rb; then
             echo "Unreplaced SHA256 placeholder in dist/algorave.rb" >&2
+            exit 1
+          fi
+          if ! grep -q "^  version \"${ver}\"$" dist/algorave.rb; then
+            echo "Cask version was not stamped to ${ver}" >&2
             exit 1
           fi
           ruby -c dist/algorave.rb

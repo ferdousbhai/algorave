@@ -206,7 +206,7 @@ final class AlgoraveMacTests: XCTestCase {
             XCTAssertNil(error)
             let http = response as? HTTPURLResponse
             XCTAssertEqual(http?.statusCode, 200)
-            XCTAssertEqual(http?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), "*")
+            XCTAssertNil(http?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"))
             XCTAssertTrue((data?.count ?? 0) > 50)
             exp.fulfill()
         }.resume()

@@ -44,15 +44,24 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
+STAGE_APP=""
+PREV_APP=""
+cleanup() {
+  rm -rf -- "$WORK"
+  [[ -n $STAGE_APP ]] && rm -rf -- "$STAGE_APP" || true
+  [[ -n $PREV_APP ]] && rm -rf -- "$PREV_APP" || true
+}
+trap cleanup EXIT
 
 VERSION="${RELEASE_TAG#v}"
 
 verify_asset() {
   local name="$1"
-  local line
-  line="$(awk -v target="$name" '$2 == target || $2 == "*" target { print $1 "  " target; exit }' "$WORK/SHA256SUMS")"
-  [[ -n $line ]] || die "SHA256SUMS has no entry for $name."
+  local sha
+  sha="$(awk -v target="$name" '$2 == target || $2 == "*" target { print $1; exit }' "$WORK/SHA256SUMS")"
+  [[ -n $sha ]] || die "SHA256SUMS has no entry for $name."
+  [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "SHA256SUMS has an invalid SHA-256 digest for $name."
+  local line="${sha}  ${name}"
   if command -v sha256sum >/dev/null 2>&1; then
     (cd -- "$WORK" && printf '%s\n' "$line" | sha256sum -c --status -) \
       || die "SHA-256 verification failed for $name."
@@ -65,10 +74,20 @@ verify_asset() {
 }
 
 if [[ "$OS" == "Darwin" ]]; then
+  (( EUID != 0 )) || die "do not run macOS install with sudo; run as your normal user."
+
   case "$ARCH" in
     arm64) ;;
     *) die "unsupported macOS architecture: $ARCH (Algorave requires Apple Silicon arm64 on macOS 15+)." ;;
   esac
+
+  if command -v sw_vers >/dev/null 2>&1; then
+    MAC_VER="$(sw_vers -productVersion 2>/dev/null || true)"
+    MAC_MAJOR="${MAC_VER%%.*}"
+    if [[ ! "$MAC_MAJOR" =~ ^[0-9]+$ ]] || (( MAC_MAJOR < 15 )); then
+      die "unsupported macOS version: ${MAC_VER:-unknown} (Algorave requires macOS 15+)."
+    fi
+  fi
 
   if (( USER_INSTALL )) || [[ ! -w /Applications ]]; then
     APP_DIR="$HOME/Applications"
@@ -89,14 +108,29 @@ if [[ "$OS" == "Darwin" ]]; then
   verify_asset "$MAC_ASSET"
 
   tar -xzf "$WORK/$MAC_ASSET" -C "$WORK"
-  [[ -d "$WORK/Algorave.app" ]] || die "archive did not contain Algorave.app."
+  if [[ -L "$WORK/Algorave.app" || ! -d "$WORK/Algorave.app" \
+        || ! -x "$WORK/Algorave.app/Contents/MacOS/AlgoraveApp" \
+        || ! -x "$WORK/Algorave.app/Contents/Helpers/algorave" ]]; then
+    die "archive did not contain a valid Algorave.app bundle."
+  fi
 
   mkdir -p "$APP_DIR" "$BIN_DIR"
   STAGE_APP="$APP_DIR/.Algorave.app.new.$$"
-  rm -rf "$STAGE_APP"
-  cp -R "$WORK/Algorave.app" "$STAGE_APP"
-  rm -rf "$APP_DIR/Algorave.app"
-  mv "$STAGE_APP" "$APP_DIR/Algorave.app"
+  PREV_APP="$APP_DIR/.Algorave.app.prev.$$"
+  rm -rf -- "$STAGE_APP" "$PREV_APP"
+  cp -Rp "$WORK/Algorave.app" "$STAGE_APP"
+  if [[ -e "$APP_DIR/Algorave.app" ]]; then
+    mv "$APP_DIR/Algorave.app" "$PREV_APP"
+  fi
+  if ! mv "$STAGE_APP" "$APP_DIR/Algorave.app"; then
+    if [[ -e "$PREV_APP" ]]; then
+      mv "$PREV_APP" "$APP_DIR/Algorave.app" || true
+    fi
+    die "failed installing Algorave.app into $APP_DIR."
+  fi
+  STAGE_APP=""
+  rm -rf -- "$PREV_APP"
+  PREV_APP=""
 
   ln -sf "$APP_DIR/Algorave.app/Contents/Helpers/algorave" "$BIN_DIR/algorave"
 
