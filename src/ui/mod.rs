@@ -2325,7 +2325,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             })?;
             if pre_state.get("playbackState").and_then(Value::as_str) == Some("stopped") {
                 return Err(
-                    "Nothing is playing right now — run `algorave play` first before `algorave sleep`.".to_string()
+                    "Nothing is playing right now. Try: algorave play --title \"Opening\" --transition cut 'stack(s(\"bd*4\")).cpm(128/4)'".to_string()
                 );
             }
             let req_bars = parse_optional_positive_u32(&req, "bars")?;

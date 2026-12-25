@@ -65,7 +65,7 @@ pub fn is_running(path: &Path) -> bool {
 /// by the studio (EOF is still returned immediately if the studio exits).
 pub fn send_request(path: &Path, request: &Value, read_timeout: Option<Duration>) -> Result<Value, String> {
     let mut stream = UnixStream::connect(path).map_err(|_| {
-        "studio window is not running (launch it with `algorave` or `nohup algorave >/dev/null 2>&1 &`)".to_string()
+        "studio window is not running (nothing played/changed). Try: nohup algorave >/dev/null 2>&1 & sleep 1 && algorave status".to_string()
     })?;
     let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
