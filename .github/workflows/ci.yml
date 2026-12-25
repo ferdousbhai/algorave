@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (Omarchy GTK4 + Strudel)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - name: Install Arch build & headless Broadway QA dependencies
+        run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git curl base-devel rust pkgconf gtk4 webkitgtk-6.0 \
+            nodejs pnpm python ruby adwaita-fonts
+
+      - uses: actions/checkout@v4
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "$PWD"
+
+      - name: Key Cargo dependency cache
+        id: deps-key
+        run: |
+          versions="$(pacman -Q rust gtk4 webkitgtk-6.0 | sha256sum | cut -c1-16)"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: cargo-arch-${{ steps.deps-key.outputs.versions }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-arch-${{ steps.deps-key.outputs.versions }}-
+            cargo-arch-
+
+      - name: Validate packaging scripts and Homebrew Cask
+        run: |
+          bash -n install.sh
+          bash -n packages/mac/scripts/bundle-app.sh
+          ruby -c packaging/homebrew/algorave.rb
+
+      - name: Install Strudel engine dependencies
+        working-directory: engine
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full Linux check suite (crate budget, Vitest 41/41, fmt, clippy, cargo test, Broadway QA)
+        run: bin/check
+
+      - name: Verify release build
+        run: cargo build --release --locked
+
+  macos:
+    name: macOS (Apple Silicon SwiftUI + Rust + Strudel)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: engine/pnpm-lock.yaml
+
+      - name: Check Cargo.lock crate budget & packaging syntax
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          MAX_EXTERNAL_CRATES = 79
+          BANNED = {
+              "async-channel", "aws-lc-rs", "dirs", "httparse", "hyper",
+              "reqwest", "ring", "rustls", "tempfile", "tiny_http", "tokio", "ureq",
+          }
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          ext = [p["name"] for p in lock["package"] if p["name"] != "algorave"]
+          found_banned = sorted(BANNED.intersection(ext))
+          if found_banned:
+              sys.exit(f"Banned crates present: {', '.join(found_banned)}")
+          if len(ext) > MAX_EXTERNAL_CRATES:
+              sys.exit(f"Crate count {len(ext)} exceeds {MAX_EXTERNAL_CRATES}")
+          print(f"Cargo.lock ok: {len(ext)}/{MAX_EXTERNAL_CRATES} external crates")
+          PY
+          bash -n install.sh
+          bash -n packages/mac/scripts/bundle-app.sh
+          ruby -c packaging/homebrew/algorave.rb
+
+      - name: Strudel engine typecheck, Vitest (41/41), and production build
+        working-directory: engine
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
+
+      - name: Rust format, clippy, unit tests, and release build (aarch64-apple-darwin)
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --release --locked
+
+      - name: Build and test native Swift Algorave.app (0 third-party Swift deps)
+        working-directory: packages/mac
+        run: |
+          swift --version
+          swift build
+          swift test
+          swift build -c release
+
+      - name: Bundle Algorave.app and verify arm64 Mach-O binaries + archive
+        run: |
+          bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
+          ls -lh dist/macos/algorave-macos-arm64.tar.gz dist/macos/SHA256SUMS
+          cat dist/macos/SHA256SUMS
+          for bin in \
+            dist/macos/Algorave.app/Contents/MacOS/AlgoraveApp \
+            dist/macos/Algorave.app/Contents/Helpers/algorave; do
+            file "$bin"
+            file "$bin" | grep -q "arm64"
+            otool -L "$bin"
+            if otool -L "$bin" | grep -Eq '(/opt/homebrew|/usr/local)'; then
+              echo "$bin links non-system dylibs" >&2
+              exit 1
+            fi
+          done
+          CLI="dist/macos/Algorave.app/Contents/Helpers/algorave"
+          "$CLI" --version
+          "$CLI" presets | python3 -c 'import json, sys; d = json.load(sys.stdin); assert len(d["patterns"]) >= 12'
+          "$CLI" guide genres | grep -q "Warehouse Techno"
+          ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$CLI" status | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["platform"] == "macos"'

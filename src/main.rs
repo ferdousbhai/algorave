@@ -1,10 +1,11 @@
-//! Algorave — native Omarchy live-coding music studio over Strudel Web Audio,
+//! Algorave — native live-coding music studio for Omarchy and macOS over Strudel Web Audio,
 //! a time-aware local AI DJ, and a JSON CLI + skill for any coding agent harness.
 
 mod agent;
 mod cli;
 mod control;
 mod curl;
+#[cfg(target_os = "linux")]
 mod engine;
 mod http;
 mod model;
@@ -14,16 +15,21 @@ mod private_file;
 mod samples;
 mod skills;
 mod store;
+#[cfg(target_os = "linux")]
 mod ui;
 mod xdg;
 
-use omui::gtk::{self, prelude::*};
-
+#[cfg(target_os = "linux")]
 const APP_ID: &str = "com.ferdousbhai.Algorave";
+#[cfg(target_os = "linux")]
 const APP_NAME: &str = "algorave";
+#[cfg(target_os = "linux")]
 const APP_TITLE: &str = "Algorave";
 
-fn main() -> gtk::glib::ExitCode {
+#[cfg(target_os = "linux")]
+fn main() -> omui::gtk::glib::ExitCode {
+    use omui::gtk::{self, prelude::*};
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     match cli::parse_start(&args) {
         cli::Start::Window => {}
@@ -54,7 +60,28 @@ fn main() -> gtk::glib::ExitCode {
     .run_with_args::<&str>(&[])
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match cli::parse_start(&args) {
+        cli::Start::Window => {
+            cli::ensure_skill();
+            cli::open_window()
+        }
+        cli::Start::Help => {
+            println!("{}", cli::HELP);
+            0
+        }
+        cli::Start::Version => {
+            println!("algorave {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        cli::Start::Command(cmd_args) => cli::run_command(&cmd_args),
+    };
+    std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::path::Path;
 

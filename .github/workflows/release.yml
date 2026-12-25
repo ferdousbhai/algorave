@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach to (e.g. v0.4.0)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  macos:
+    name: macOS arm64 (Algorave.app)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify tag matches Cargo.toml version
+        run: |
+          ver="${TAG#v}"
+          pkg_ver="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [[ "$ver" != "$pkg_ver" ]]; then
+            echo "Tag ($ver) does not match Cargo.toml ($pkg_ver)" >&2
+            exit 1
+          fi
+
+      - name: Build Rust CLI and native Swift Algorave.app
+        run: |
+          cargo build --release --locked
+          (cd packages/mac && swift test && swift build -c release)
+          bash packages/mac/scripts/bundle-app.sh --version "${TAG#v}" --out-dir dist/macos
+          for bin in \
+            dist/macos/Algorave.app/Contents/MacOS/AlgoraveApp \
+            dist/macos/Algorave.app/Contents/Helpers/algorave; do
+            file "$bin" | grep -q "arm64"
+            if otool -L "$bin" | grep -Eq '(/opt/homebrew|/usr/local)'; then
+              echo "$bin links non-system dylibs" >&2
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: algorave-macos-arm64
+          path: dist/macos/algorave-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  linux-x86_64:
+    name: Linux x86_64 (Arch/Omarchy)
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 45
+    steps:
+      - name: Install Arch dependencies
+        run: |
+          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          pacman -Syu --noconfirm --needed git curl base-devel rust pkgconf gtk4 webkitgtk-6.0
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build and package Linux x86_64 archive
+        run: |
+          git config --global --add safe.directory "$PWD"
+          ver="${TAG#v}"
+          cargo build --release --locked
+          stage="dist/algorave-${ver}-x86_64"
+          mkdir -p "$stage"
+          install -Dm755 target/release/algorave "$stage/algorave"
+          install -Dm644 packaging/algorave.desktop "$stage/algorave.desktop"
+          install -Dm644 packaging/algorave.svg "$stage/algorave.svg"
+          install -Dm644 LICENSE "$stage/LICENSE"
+          install -Dm644 THIRD_PARTY_NOTICES.md "$stage/THIRD_PARTY_NOTICES.md"
+          tar -C dist -czf "dist/algorave-${ver}-x86_64.tar.gz" "algorave-${ver}-x86_64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: algorave-linux-x86_64
+          path: dist/algorave-*-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, linux-x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Package source tarball, render Homebrew Cask, and generate SHA256SUMS
+        run: |
+          ver="${TAG#v}"
+          git archive --format=tar.gz --prefix="algorave-${ver}/" -o "dist/algorave-${ver}-src.tar.gz" HEAD
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+
+          mac_sha="$(sha256sum dist/algorave-macos-arm64.tar.gz | awk '{print $1}')"
+          sed -e "s|__SHA256_MACOS_ARM64__|${mac_sha}|g" packaging/homebrew/algorave.rb > dist/algorave.rb
+          if grep -q '__SHA256_' dist/algorave.rb; then
+            echo "Unreplaced SHA256 placeholder in dist/algorave.rb" >&2
+            exit 1
+          fi
+          ruby -c dist/algorave.rb
+
+          (
+            cd dist
+            sha256sum \
+              "algorave-${ver}-x86_64.tar.gz" \
+              "algorave-${ver}-src.tar.gz" \
+              "algorave-macos-arm64.tar.gz" \
+              algorave.rb \
+              install.sh > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Attach assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/*.tar.gz \
+              dist/algorave.rb \
+              dist/install.sh \
+              dist/SHA256SUMS \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" \
+              dist/*.tar.gz \
+              dist/algorave.rb \
+              dist/install.sh \
+              dist/SHA256SUMS \
+              --title "Algorave $TAG" \
+              --generate-notes \
+              --repo "$GITHUB_REPOSITORY"
+          fi

@@ -117,6 +117,13 @@ assert d["bars"] == 8, d
 assert d["state"]["playbackState"] == "playing", d
 '
 
+ALGORAVE_SOCKET="$CLI_SOCK" ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$BIN" dj --once "calm drumless ambient piano" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert d["backend"] == "preset", d
+assert d["preset"]["id"] == "ambient-drift-keys", d
+'
+
 ALGORAVE_SOCKET="$CLI_SOCK" "$BIN" stop | python3 -c '
 import json, sys
 d = json.load(sys.stdin)

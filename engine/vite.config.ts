@@ -56,7 +56,7 @@ function sameOriginSuperdoughWorklet(): Plugin {
         const declaration = match[0];
         const replacement = declaration.replace(
           /"data:text\/javascript;base64,[A-Za-z0-9+/=]+"/,
-          JSON.stringify("algorave://app/superdough-worklets.js"),
+          '(typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin + "/superdough-worklets.js" : "algorave://app/superdough-worklets.js")',
         );
         transformed = transformed.replace(declaration, replacement);
       }

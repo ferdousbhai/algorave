@@ -1,4 +1,5 @@
 //! Atomic local persistence for saved user patterns and studio preferences.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::private_file::atomic_write;
 use crate::xdg;

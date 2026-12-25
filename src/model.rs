@@ -2,9 +2,9 @@
 //! 1. `ALGORAVE_LLM_URL` explicit override (or disable via `none`/`off`/`0`)
 //! 2. `omarchy-local-ai` (`~/.local/state/omarchy/agent-local/{status,network}.json`,
 //!    pinned `~/.config/omarchy/defaults/local-model`, with `start` + RAII `hold`)
-//! 3. `LLAMA_BASE_URL`
-//! 4. `http://127.0.0.1:9931/v1` (Ghost & Omarchy shared Inkling 2 Mini default)
-//! 5. `http://127.0.0.1:8080/v1` (upstream `llama-server` fallback)
+//! 3. `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379/v1`, LiteRT-LM on macOS/ANE)
+//! 4. `LLAMA_BASE_URL`
+//! 5. Local loopback defaults (`127.0.0.1:9379`, `127.0.0.1:9931`, `127.0.0.1:8080`)
 //!
 //! Decision-only servers (whose `/v1/models` `output_modalities` lack `text`/`chat`) are skipped.
 
@@ -19,10 +19,13 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
-const DEFAULT_URLS: &[&str] = &["http://127.0.0.1:9931/v1", "http://127.0.0.1:8080/v1"];
+const DEFAULT_LITERT_LM_URL: &str = "http://127.0.0.1:9379/v1";
+const DEFAULT_LLAMA_INKLING_URL: &str = "http://127.0.0.1:9931/v1";
+const DEFAULT_LLAMA_FALLBACK_URL: &str = "http://127.0.0.1:8080/v1";
 const DISABLED_VALUES: &[&str] = &["none", "off", "false", "0", "disabled"];
 const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const SAMPLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LLM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const LLM_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -65,6 +68,7 @@ impl DiscoveredModel {
             || self.display_name.to_ascii_lowercase().contains("inkling")
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn badge_label(&self) -> String {
         match &self.source {
             ModelSource::OmarchyLocal { active: false, .. } => format!("{} (idle)", self.display_name),
@@ -117,6 +121,8 @@ pub struct ModelLocator {
     explicit_url: Option<String>,
     explicit_model: Option<String>,
     explicit_key: Option<String>,
+    litert_lm_base_url: Option<String>,
+    litert_lm_api_key: Option<String>,
     llama_base_url: Option<String>,
     llama_api_key: Option<String>,
     probe_defaults: bool,
@@ -130,6 +136,8 @@ impl ModelLocator {
             explicit_url: env::var("ALGORAVE_LLM_URL").ok(),
             explicit_model: env::var("ALGORAVE_LLM_MODEL").ok(),
             explicit_key: env::var("ALGORAVE_LLM_API_KEY").ok(),
+            litert_lm_base_url: env::var("LITERT_LM_BASE_URL").ok(),
+            litert_lm_api_key: env::var("LITERT_LM_API_KEY").ok(),
             llama_base_url: env::var("LLAMA_BASE_URL").ok(),
             llama_api_key: env::var("LLAMA_API_KEY").ok(),
             probe_defaults: true,
@@ -144,6 +152,8 @@ impl ModelLocator {
             explicit_url: None,
             explicit_model: None,
             explicit_key: None,
+            litert_lm_base_url: None,
+            litert_lm_api_key: None,
             llama_base_url: None,
             llama_api_key: None,
             probe_defaults: false,
@@ -157,6 +167,18 @@ impl ModelLocator {
     }
 
     #[cfg(test)]
+    pub fn with_litert_lm_base_url(mut self, url: impl Into<String>) -> Self {
+        self.litert_lm_base_url = Some(url.into());
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_litert_lm_api_key(mut self, key: impl Into<String>) -> Self {
+        self.litert_lm_api_key = Some(key.into());
+        self
+    }
+
+    #[cfg(test)]
     pub fn with_llama_base_url(mut self, url: impl Into<String>) -> Self {
         self.llama_base_url = Some(url.into());
         self
@@ -165,14 +187,16 @@ impl ModelLocator {
     /// Fast, non-intrusive probe used by the header status pill and before starting a turn.
     pub fn discover(&self) -> Result<DiscoveredModel, String> {
         let want_model = self.explicit_model.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let api_key = self.explicit_key.as_deref().or(self.llama_api_key.as_deref()).and_then(valid_key);
+        let explicit_key = self.explicit_key.as_deref().and_then(valid_key);
+        let litert_key = explicit_key.clone().or_else(|| self.litert_lm_api_key.as_deref().and_then(valid_key));
+        let llama_key = explicit_key.clone().or_else(|| self.llama_api_key.as_deref().and_then(valid_key));
 
         if let Some(raw) = self.explicit_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if DISABLED_VALUES.iter().any(|v| raw.eq_ignore_ascii_case(v)) {
+            if is_disabled(raw) {
                 return Err("Local AI DJ is disabled via ALGORAVE_LLM_URL.".to_string());
             }
             let base = normalize_v1_url(raw);
-            return probe_openai_server(&base, api_key, want_model)
+            return probe_openai_server(&base, llama_key.or(litert_key), want_model)
                 .map_err(|why| format!("Could not reach ALGORAVE_LLM_URL ({base}): {why}"));
         }
 
@@ -180,23 +204,59 @@ impl ModelLocator {
             return Ok(omarchy);
         }
 
-        let mut candidates: Vec<String> = Vec::new();
+        let mut candidates: Vec<(String, Option<String>)> = Vec::new();
+        let mut push_candidate = |url: &str, key: Option<String>| {
+            let norm = normalize_v1_url(url);
+            if !candidates.iter().any(|(u, _)| u == &norm) {
+                candidates.push((norm, key));
+            }
+        };
+
+        let mut litert_disabled = false;
+        if let Some(raw) = self.litert_lm_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if is_disabled(raw) {
+                litert_disabled = true;
+            } else {
+                push_candidate(raw, litert_key.clone());
+            }
+        }
+        let mut llama_disabled = false;
         if let Some(raw) = self.llama_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            candidates.push(normalize_v1_url(raw));
+            if is_disabled(raw) {
+                llama_disabled = true;
+            } else {
+                push_candidate(raw, llama_key.clone());
+            }
         }
         if self.probe_defaults {
-            for url in DEFAULT_URLS {
-                let norm = normalize_v1_url(url);
-                if !candidates.contains(&norm) {
-                    candidates.push(norm);
+            #[cfg(target_os = "macos")]
+            {
+                if !litert_disabled {
+                    push_candidate(DEFAULT_LITERT_LM_URL, litert_key.clone());
+                }
+                if !llama_disabled {
+                    push_candidate(DEFAULT_LLAMA_INKLING_URL, llama_key.clone());
+                    push_candidate(DEFAULT_LLAMA_FALLBACK_URL, llama_key.clone());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if !llama_disabled {
+                    push_candidate(DEFAULT_LLAMA_INKLING_URL, llama_key.clone());
+                }
+                if !litert_disabled {
+                    push_candidate(DEFAULT_LITERT_LM_URL, litert_key.clone());
+                }
+                if !llama_disabled {
+                    push_candidate(DEFAULT_LLAMA_FALLBACK_URL, llama_key.clone());
                 }
             }
         }
 
         let mut saw_decision_only = false;
         let mut last_err = None;
-        for base in &candidates {
-            match probe_openai_server(base, api_key.clone(), want_model) {
+        for (base, key) in &candidates {
+            match probe_openai_server(base, key.clone(), want_model) {
                 Ok(model) => return Ok(model),
                 Err(why) => {
                     if why.contains("decision-only") {
@@ -209,14 +269,23 @@ impl ModelLocator {
 
         if saw_decision_only {
             return Err(
-                "Only a decision-only model server was found; start a chat model (e.g. `omarchy models use best text` or Inkling on 127.0.0.1:9931)."
+                "Only a decision-only model server was found; start a chat model (e.g. LiteRT-LM on 127.0.0.1:9379, `omarchy models use best text`, or Inkling on 127.0.0.1:9931)."
                     .to_string(),
             );
         }
         let detail = last_err.map(|e| format!(" ({e})")).unwrap_or_default();
-        Err(format!(
-            "No local chat model found. Run `omarchy models use best text` or start a local llama-server on 127.0.0.1:9931{detail}."
-        ))
+        #[cfg(target_os = "macos")]
+        {
+            Err(format!(
+                "No local chat model found. Start `litert-lm serve --host 127.0.0.1 --port 9379` or a local OpenAI-compatible server (or set ALGORAVE_LLM_URL){detail}."
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(format!(
+                "No local chat model found. Run `omarchy models use best text` or start a local llama-server on 127.0.0.1:9931 or LiteRT-LM on 127.0.0.1:9379{detail}."
+            ))
+        }
     }
 
     /// Resolve a ready endpoint, starting & holding an `omarchy-local-ai` local model when needed.
@@ -485,6 +554,10 @@ pub fn normalize_v1_url(raw: &str) -> String {
     if !after_scheme.contains('/') { format!("{with_scheme}/v1") } else { with_scheme }
 }
 
+fn is_disabled(raw: &str) -> bool {
+    DISABLED_VALUES.iter().any(|v| raw.eq_ignore_ascii_case(v))
+}
+
 fn valid_key(raw: &str) -> Option<String> {
     let t = raw.trim();
     (!t.is_empty() && !t.chars().any(char::is_control)).then(|| t.to_string())
@@ -654,5 +727,56 @@ mod tests {
         drop(hold);
         assert!(hold_path.exists());
         probe_ex.try_lock().unwrap();
+    }
+
+    #[test]
+    fn discovers_litert_lm_endpoint_and_falls_back_to_llama_when_disabled() {
+        let litert = TestHttpServer::new();
+        let litert_addr = litert.addr();
+        let litert_handle = std::thread::spawn(move || {
+            let req = litert.recv();
+            assert_eq!(req.header("authorization"), Some("Bearer litert-secret"));
+            let body = json!({
+                "data": [{
+                    "id": "gemma-4-e2b-it",
+                    "name": "Gemma 4 E2B (LiteRT-LM)",
+                    "architecture": { "output_modalities": ["text"] },
+                    "meta": { "n_ctx": 32768 }
+                }]
+            });
+            req.respond(200, "application/json", body.to_string().as_bytes());
+        });
+
+        let llama = TestHttpServer::new();
+        let llama_addr = llama.addr();
+        let llama_handle = std::thread::spawn(move || {
+            let req = llama.recv();
+            let body = json!({
+                "data": [{
+                    "id": "llama-local",
+                    "architecture": { "output_modalities": ["text"] }
+                }]
+            });
+            req.respond(200, "application/json", body.to_string().as_bytes());
+        });
+
+        let dir = TempDir::new().unwrap();
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
+            .with_litert_lm_base_url(format!("http://{litert_addr}"))
+            .with_litert_lm_api_key("litert-secret")
+            .with_llama_base_url(format!("http://{llama_addr}"));
+        let found = loc.discover().unwrap();
+        assert_eq!(found.model_id, "gemma-4-e2b-it");
+        assert_eq!(found.display_name, "Gemma 4 E2B (LiteRT-LM)");
+        assert_eq!(found.api_key.as_deref(), Some("litert-secret"));
+        litert_handle.join().unwrap();
+
+        // LITERT_LM_BASE_URL=none skips LiteRT-LM cleanly and discovers LLAMA_BASE_URL.
+        let loc_skip = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string())
+            .with_litert_lm_base_url("none")
+            .with_llama_base_url(format!("http://{llama_addr}"));
+        let fallback = loc_skip.discover().unwrap();
+        assert_eq!(fallback.model_id, "llama-local");
+        llama_handle.join().unwrap();
     }
 }

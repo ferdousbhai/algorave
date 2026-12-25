@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
-# Install Algorave for Omarchy from its latest GitHub release:
+# Install Algorave (Omarchy / Arch Linux x86_64 & aarch64, Apple Silicon macOS 15+)
+# from its latest GitHub release:
 #
-#   curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash
+#   Linux (Omarchy): curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash
+#   macOS (arm64):   curl -fsSL https://ferdousbhai.com/algorave/install.sh | bash
 #
 # Idempotent: safe to re-run to update to the latest release. Pass --with-skill
-# to also register the optional coding-agent skill (~/.agents/skills/algorave).
+# to also register the optional coding-agent skill (~/.agents/skills/algorave),
+# or --user on macOS to install under ~/Applications and ~/.local/bin.
 set -euo pipefail
 
 REPO="ferdousbhai/algorave"
 RELEASE_TAG="${ALGORAVE_RELEASE_TAG:-v0.3.1}"
 BASE_URL="${ALGORAVE_RELEASES:-https://github.com/$REPO/releases/download/$RELEASE_TAG}"
 WITH_SKILL=0
+USER_INSTALL=0
 
 for arg in "$@"; do
   case "$arg" in
     --with-skill) WITH_SKILL=1 ;;
+    --user) USER_INSTALL=1 ;;
     -h|--help)
-      echo "Usage: sudo bash install.sh [--with-skill]"
+      echo "Usage: bash install.sh [--with-skill] [--user]"
       exit 0
       ;;
     *)
@@ -31,17 +36,95 @@ die() {
   exit 1
 }
 
+for tool in curl tar install; do
+  command -v "$tool" >/dev/null || die "$tool is required."
+done
+
+OS="$(uname -s)"
+ARCH="$(uname -m)"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+
+VERSION="${RELEASE_TAG#v}"
+
+verify_asset() {
+  local name="$1"
+  local line
+  line="$(awk -v target="$name" '$2 == target || $2 == "*" target { print $1 "  " target; exit }' "$WORK/SHA256SUMS")"
+  [[ -n $line ]] || die "SHA256SUMS has no entry for $name."
+  if command -v sha256sum >/dev/null 2>&1; then
+    (cd -- "$WORK" && printf '%s\n' "$line" | sha256sum -c --status -) \
+      || die "SHA-256 verification failed for $name."
+  elif command -v shasum >/dev/null 2>&1; then
+    (cd -- "$WORK" && printf '%s\n' "$line" | shasum -a 256 -c --status -) \
+      || die "SHA-256 verification failed for $name."
+  else
+    die "sha256sum or shasum is required for SHA-256 verification."
+  fi
+}
+
+if [[ "$OS" == "Darwin" ]]; then
+  case "$ARCH" in
+    arm64) ;;
+    *) die "unsupported macOS architecture: $ARCH (Algorave requires Apple Silicon arm64 on macOS 15+)." ;;
+  esac
+
+  if (( USER_INSTALL )) || [[ ! -w /Applications ]]; then
+    APP_DIR="$HOME/Applications"
+    BIN_DIR="$HOME/.local/bin"
+  else
+    APP_DIR="/Applications"
+    if [[ -d /usr/local/bin && -w /usr/local/bin ]]; then
+      BIN_DIR="/usr/local/bin"
+    else
+      BIN_DIR="$HOME/.local/bin"
+    fi
+  fi
+
+  MAC_ASSET="algorave-macos-arm64.tar.gz"
+  curl -fsSL -o "$WORK/SHA256SUMS" "$BASE_URL/SHA256SUMS"
+  echo "Downloading Algorave ${VERSION} (macos-arm64)..."
+  curl -fsSL -o "$WORK/$MAC_ASSET" "$BASE_URL/$MAC_ASSET"
+  verify_asset "$MAC_ASSET"
+
+  tar -xzf "$WORK/$MAC_ASSET" -C "$WORK"
+  [[ -d "$WORK/Algorave.app" ]] || die "archive did not contain Algorave.app."
+
+  mkdir -p "$APP_DIR" "$BIN_DIR"
+  STAGE_APP="$APP_DIR/.Algorave.app.new.$$"
+  rm -rf "$STAGE_APP"
+  cp -R "$WORK/Algorave.app" "$STAGE_APP"
+  rm -rf "$APP_DIR/Algorave.app"
+  mv "$STAGE_APP" "$APP_DIR/Algorave.app"
+
+  ln -sf "$APP_DIR/Algorave.app/Contents/Helpers/algorave" "$BIN_DIR/algorave"
+
+  if (( WITH_SKILL )); then
+    "$BIN_DIR/algorave" skill install >/dev/null || true
+  fi
+
+  echo "Installed Algorave ${VERSION} to $APP_DIR/Algorave.app and $BIN_DIR/algorave."
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) echo "Note: add $BIN_DIR to your PATH (e.g. export PATH=\"$BIN_DIR:\$PATH\")." ;;
+  esac
+  echo "Launch via 'algorave open' or $APP_DIR/Algorave.app."
+  exit 0
+fi
+
+# ── Linux / Omarchy install path (unchanged) ─────────────────────────────────
+
+[[ "$OS" == "Linux" ]] || die "unsupported OS: $OS (expected Linux or Darwin)."
+
 SUDO=""
 if (( EUID != 0 )); then
   command -v sudo >/dev/null || die "run with sudo (or as root)."
   SUDO="sudo"
 fi
 
-for tool in curl tar sha256sum install; do
-  command -v "$tool" >/dev/null || die "$tool is required."
-done
+command -v sha256sum >/dev/null || die "sha256sum is required."
 
-ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|aarch64) ;;
   *) die "unsupported architecture: $ARCH (expected x86_64 or aarch64)." ;;
@@ -51,20 +134,7 @@ if command -v pacman >/dev/null; then
   $SUDO pacman -S --needed --noconfirm gtk4 webkitgtk-6.0
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf -- "$WORK"' EXIT
-
-VERSION="${RELEASE_TAG#v}"
 curl -fsSL -o "$WORK/SHA256SUMS" "$BASE_URL/SHA256SUMS"
-
-verify_asset() {
-  local name="$1"
-  local line
-  line="$(awk -v target="$name" '$2 == target || $2 == "*" target { print $1 "  " target; exit }' "$WORK/SHA256SUMS")"
-  [[ -n $line ]] || die "SHA256SUMS has no entry for $name."
-  (cd -- "$WORK" && printf '%s\n' "$line" | sha256sum -c --status -) \
-    || die "SHA-256 verification failed for $name."
-}
 
 BIN_ASSET="algorave-${VERSION}-${ARCH}.tar.gz"
 SRC_ASSET="algorave-${VERSION}-src.tar.gz"

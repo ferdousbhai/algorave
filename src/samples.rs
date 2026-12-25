@@ -5,6 +5,7 @@
 //! in the binary so the sound registry initializes instantaneously and offline.
 //! Individual WAV/MP3/FLAC samples are fetched on demand from commit-pinned GitHub URLs and
 //! cached atomically in `$XDG_CACHE_HOME/algorave/samples/`.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::http;
 use crate::model::SAMPLE_CONNECT_TIMEOUT;

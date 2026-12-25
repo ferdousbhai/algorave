@@ -3,30 +3,35 @@
 //! Commands run before GTK starts: JSON on stdout (Markdown for `guide` and `skill`), 1-line error
 //! on stderr, exit `0` on success and `1` on failure. Only `algorave` / `algorave open` launches the window.
 
-use crate::control::{DEFAULT_TIMEOUT, is_running, play_timeout, send_request, socket_path};
+use crate::agent::{AgentEvent, SessionControl, ToolExecutor, TransitionKind, run_turn};
+use crate::control::{DEFAULT_TIMEOUT, is_running, not_running_hint, play_timeout, send_request, socket_path};
 use crate::model::ModelLocator;
-use crate::omarchy_agent::discover_default_omarchy_agent;
-use crate::presets::{catalog, format_presets_for_agent};
+use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, run_omarchy_agent_turn};
+use crate::presets::{catalog, extract_bpm, format_presets_for_agent, match_offline_preset};
 use crate::private_file::atomic_write;
 use crate::skills::{SKILLS, find_skill, topic_list};
-use crate::store::Store;
+use crate::store::{DjBackend, Store};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub const HELP: &str = "algorave — native Omarchy live-coding Strudel studio & time-aware DJ (JSON CLI)
+pub const HELP: &str = "algorave — native live-coding Strudel studio & time-aware DJ for Omarchy and macOS (JSON CLI)
 
 Commands:
-  open                                                    open the studio window (same as `algorave` alone)
-  status                                                  studio window state and local model availability
+  open                                                    open the studio window (GTK 4 on Omarchy, Algorave.app on macOS)
+  status                                                  studio window state and local model / agent availability
   state                                                   live pattern, title, BPM, local clock, elapsed time, bars, setLog
   play [--title NAME] [--transition blend|handoff|cut] [--cycles N] [CODE | -]
                                                           validate and play/crossfade Strudel code in the running studio
   sleep [--bars N | --seconds S] [--note TEXT]            wait in real time with studio countdown; wakes on steer/skip
   validate [CODE | -]                                     validate Strudel code against the live sound registry (dry-run)
+  dj [--backend auto|local|cloud] [--once] [--stream-json] [PROMPT | -]
+                                                          ask the AI DJ (local model -> coding agent -> presets) to compose & play
   stop                                                    silence playback
   guide [genres|vocabulary|composition|transitions|presets]
                                                           print built-in Strudel & Algorave craft guides (works offline)
@@ -34,7 +39,7 @@ Commands:
   skill [install|uninstall]                               print the agent SKILL.md, or install/remove ~/.agents/skills/algorave
 
 Run `algorave <command> --help` for flags and examples.
-With no command (or `open`), algorave opens its native GTK 4 window.
+With no command (or `open`), algorave opens its native studio window.
 Exit codes: 0 on success, 1 on any error (1-line error on stderr with `Try:` hint).";
 
 const SKILL_MD: &str = include_str!("../skills/algorave/SKILL.md");
@@ -90,6 +95,7 @@ pub fn run_command(args: &[String]) -> i32 {
         "validate" => run_validate(rest),
         "play" => run_play(rest),
         "sleep" => run_sleep(rest),
+        "dj" => run_dj(rest),
         other => fail(unknown_command_message(other)),
     }
 }
@@ -100,9 +106,11 @@ fn has_help_flag(args: &[String]) -> bool {
 
 pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "open" => Some("Usage: algorave open\nLaunch the native GTK 4 Algorave studio window (takes no arguments)."),
+        "open" => Some(
+            "Usage: algorave open\nLaunch the native Algorave studio window (GTK 4 on Omarchy, Algorave.app on macOS; takes no arguments).",
+        ),
         "status" => Some(
-            "Usage: algorave status\nReturn JSON with running studio state, socket path, local model, and default Omarchy agent.",
+            "Usage: algorave status\nReturn JSON with running studio state, socket path, local model, and discovered coding agent.",
         ),
         "state" => Some(
             "Usage: algorave state\nReturn live code, title, BPM, playbackState, clock, bars, setLog, and manualEditSinceLastTool.",
@@ -116,6 +124,9 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         ),
         "sleep" => Some(
             "Usage: algorave sleep [--bars N | --seconds S] [--note TEXT]\nWait in real musical time with a live studio countdown; wakes on listener steer/skip/stop.\nExample: algorave sleep --bars 16 --note \"Letting groove breathe\"",
+        ),
+        "dj" => Some(
+            "Usage: algorave dj [--backend auto|local|cloud] [--once] [--stream-json] [--session-id ID] [--history-file PATH] [PROMPT | -]\nAsk the built-in AI DJ (local model -> coding agent -> offline presets) to compose and play in the running studio.\nExample: algorave dj --once \"132 BPM dark Berlin warehouse techno\"",
         ),
         "guide" => Some(
             "Usage: algorave guide [genres|vocabulary|composition|transitions|presets]\nPrint built-in Strudel craft guides offline (no arguments lists all topics).\nExample: algorave guide genres",
@@ -147,6 +158,9 @@ pub fn unknown_command_message(cmd: &str) -> String {
         "wait" | "hold" => {
             format!("unknown command {cmd:?}. Try: algorave sleep --bars 16")
         }
+        "compose" | "ask" | "prompt" | "vibe" | "evolve" => {
+            format!("unknown command {cmd:?}. Try: algorave dj --once \"dark Berlin warehouse techno\"")
+        }
         "check" | "lint" | "test" | "dry-run" => {
             format!("unknown command {cmd:?}. Try: algorave validate 'stack(s(\"bd*4\")).cpm(128/4)'")
         }
@@ -154,7 +168,7 @@ pub fn unknown_command_message(cmd: &str) -> String {
             format!("unknown command {cmd:?}. Try: algorave guide genres")
         }
         _ => format!(
-            "unknown command {cmd:?}. Valid: open, status, state, play, sleep, validate, stop, guide, presets, skill. Try: algorave --help"
+            "unknown command {cmd:?}. Valid: open, status, state, play, sleep, validate, dj, stop, guide, presets, skill. Try: algorave --help"
         ),
     }
 }
@@ -189,10 +203,88 @@ fn print_json(val: &Value) -> i32 {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub enum MacAppTarget {
+    Bundle(PathBuf),
+    AppName(String),
+}
+
+/// Resolves the macOS `Algorave.app` launch target in priority order:
+/// 1. `ALGORAVE_APP` explicit path or app name
+/// 2. Enclosing `.app` bundle when invoked via `Algorave.app/Contents/Helpers/algorave`
+/// 3. `/Applications/Algorave.app`
+/// 4. `~/Applications/Algorave.app`
+/// 5. LaunchServices app name `"Algorave"` (`open -a Algorave`)
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn resolve_macos_app_target(
+    explicit: Option<&str>,
+    exe_path: Option<&Path>,
+    home: Option<&Path>,
+    apps_dir: &Path,
+) -> MacAppTarget {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = Path::new(raw);
+        if raw.contains('/') || p.extension().is_some_and(|e| e == "app") {
+            return MacAppTarget::Bundle(p.to_path_buf());
+        }
+        return MacAppTarget::AppName(raw.to_string());
+    }
+    if let Some(exe) = exe_path {
+        for ancestor in exe.ancestors().skip(1) {
+            if ancestor.extension().is_some_and(|e| e == "app") && ancestor.is_dir() {
+                return MacAppTarget::Bundle(ancestor.to_path_buf());
+            }
+        }
+    }
+    let system_app = apps_dir.join("Algorave.app");
+    if system_app.is_dir() {
+        return MacAppTarget::Bundle(system_app);
+    }
+    if let Some(h) = home {
+        let user_app = h.join("Applications").join("Algorave.app");
+        if user_app.is_dir() {
+            return MacAppTarget::Bundle(user_app);
+        }
+    }
+    MacAppTarget::AppName("Algorave".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_window() -> i32 {
+    let explicit = std::env::var("ALGORAVE_APP").ok();
+    let exe = std::env::current_exe().ok();
+    let home = crate::xdg::home_dir();
+    let target =
+        resolve_macos_app_target(explicit.as_deref(), exe.as_deref(), home.as_deref(), Path::new("/Applications"));
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    match &target {
+        MacAppTarget::Bundle(path) => {
+            cmd.arg(path);
+        }
+        MacAppTarget::AppName(name) => {
+            cmd.args(["-a", name]);
+        }
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => 0,
+        Ok(out) => {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let why = if detail.is_empty() { format!("exit {}", out.status.code().unwrap_or(-1)) } else { detail };
+            fail(format!("could not launch Algorave.app ({why}). Try: open -a Algorave"))
+        }
+        Err(e) => fail(format!("could not run /usr/bin/open ({e}). Try: open -a Algorave")),
+    }
+}
+
 fn run_open(args: &[String]) -> i32 {
     if has_help_flag(args) {
         println!("{}", subcommand_help("open").unwrap());
         return 0;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if args.is_empty() {
+        return open_window();
     }
     fail("open takes no arguments. Try: algorave open")
 }
@@ -422,14 +514,15 @@ fn run_status(args: &[String]) -> i32 {
     let prefs = Store::open_default().load_prefs();
     let mut payload = json!({
         "running": running,
+        "platform": std::env::consts::OS,
         "socket": sock.display().to_string(),
         "djBackend": prefs.dj_backend.as_str(),
         "localModel": model,
+        "defaultAgent": default_agent,
         "defaultOmarchyAgent": default_agent,
     });
     if !running {
-        payload["hint"] =
-            json!("Studio window is not running. Try: nohup algorave >/dev/null 2>&1 & sleep 1 && algorave status");
+        payload["hint"] = json!(format!("Studio window is not running. Try: {}", not_running_hint()));
     }
     print_json(&payload)
 }
@@ -711,6 +804,517 @@ fn run_sleep(args: &[String]) -> i32 {
     }
 }
 
+// ── Cross-Platform AI DJ Runner (`algorave dj`) ──────────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+struct DjArgs {
+    backend: Option<DjBackend>,
+    once: bool,
+    stream_json: bool,
+    session_id: Option<String>,
+    history_file: Option<PathBuf>,
+    prompt_arg: Option<String>,
+}
+
+fn parse_dj_args(args: &[String]) -> Result<DjArgs, String> {
+    let mut backend: Option<DjBackend> = None;
+    let mut once = false;
+    let mut stream_json = false;
+    let mut session_id: Option<String> = None;
+    let mut history_file: Option<PathBuf> = None;
+    let mut prompt_arg: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--backend requires auto, local, or cloud. Try: algorave dj --backend auto \"techno\""
+                        .to_string());
+                };
+                backend = match val.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Some(DjBackend::Auto),
+                    "local" => Some(DjBackend::Local),
+                    "cloud" => Some(DjBackend::Cloud),
+                    _ => {
+                        return Err(format!(
+                            "invalid --backend {val:?} (expected auto, local, or cloud). Try: algorave dj --backend auto \"techno\""
+                        ));
+                    }
+                };
+                i += 2;
+            }
+            "--once" => {
+                once = true;
+                i += 1;
+            }
+            "--stream-json" => {
+                stream_json = true;
+                i += 1;
+            }
+            "--session-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--session-id requires a value. Try: algorave dj --help".to_string());
+                };
+                if !val.trim().is_empty() {
+                    session_id = Some(val.trim().to_string());
+                }
+                i += 2;
+            }
+            "--history-file" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--history-file requires a path. Try: algorave dj --help".to_string());
+                };
+                history_file = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "-" if prompt_arg.is_none() => {
+                prompt_arg = Some("-".to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag {other:?} (valid: --backend, --once, --stream-json, --session-id, --history-file). Try: algorave dj --help"
+                ));
+            }
+            other if prompt_arg.is_none() => {
+                prompt_arg = Some(other.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected argument {other:?} (quote prompt as one argument or pipe via `-`). Try: algorave dj \"dark berlin techno\""
+                ));
+            }
+        }
+    }
+
+    Ok(DjArgs { backend, once, stream_json, session_id, history_file, prompt_arg })
+}
+
+fn read_prompt_arg(arg: Option<&str>) -> Result<String, String> {
+    let example = "algorave dj --once \"132 BPM dark Berlin warehouse techno\"";
+    match arg {
+        None if io::stdin().is_terminal() => {
+            Err(format!("missing DJ prompt argument (or pass `-` to read stdin). Try: {example}"))
+        }
+        Some("-") | None => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf).map_err(|e| format!("failed reading stdin: {e}"))?;
+            let trimmed = buf.trim().to_string();
+            if trimmed.is_empty() {
+                Err(format!("missing DJ prompt (stdin was empty). Try: {example}"))
+            } else {
+                Ok(trimmed)
+            }
+        }
+        Some(prompt) => {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() {
+                Err(format!("DJ prompt must not be empty. Try: {example}"))
+            } else {
+                Ok(trimmed.to_string())
+            }
+        }
+    }
+}
+
+struct SocketToolExecutor {
+    sock: PathBuf,
+    once: bool,
+}
+
+impl ToolExecutor for SocketToolExecutor {
+    fn state_snapshot(&self, _clear_manual_edit: bool) -> Result<Value, String> {
+        let mut state = send_request(&self.sock, &json!({ "cmd": "state" }), Some(DEFAULT_TIMEOUT))?;
+        if self.once {
+            state["autoEvolve"] = json!(false);
+        }
+        Ok(state)
+    }
+
+    fn play_pattern(
+        &self,
+        code: &str,
+        title: Option<&str>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+    ) -> Result<String, String> {
+        self.play_pattern_with_state(code, title, transition, cycles).map(|(msg, _)| msg)
+    }
+
+    fn play_pattern_with_state(
+        &self,
+        code: &str,
+        title: Option<&str>,
+        transition: TransitionKind,
+        cycles: Option<u32>,
+    ) -> Result<(String, Option<Value>), String> {
+        let mut req = json!({
+            "cmd": "play",
+            "code": code,
+            "transition": transition.as_str(),
+        });
+        if let Some(t) = title {
+            req["title"] = json!(t);
+        }
+        if let Some(c) = cycles {
+            req["cycles"] = json!(c);
+        }
+        let res = send_request(&self.sock, &req, Some(play_timeout(transition.as_str(), cycles)))?;
+        let msg = res.get("message").and_then(Value::as_str).unwrap_or("Playing.").to_string();
+        let mut state = res.get("state").cloned();
+        if self.once
+            && let Some(st) = state.as_mut()
+        {
+            st["autoEvolve"] = json!(false);
+        }
+        Ok((msg, state))
+    }
+
+    fn hold_sleep(&self, bars: Option<u32>, seconds: Option<f64>, note: &str) -> Option<Result<Value, String>> {
+        if self.once {
+            return Some(Ok(json!({
+                "sleptSeconds": 0.0,
+                "requestedSeconds": 0.0,
+                "wokenBy": "auto_evolve_disabled",
+            })));
+        }
+        let mut req = json!({ "cmd": "sleep" });
+        if let Some(b) = bars {
+            req["bars"] = json!(b);
+        }
+        if let Some(s) = seconds {
+            req["seconds"] = json!(s);
+        }
+        if !note.trim().is_empty() {
+            req["note"] = json!(note.trim());
+        }
+        Some(send_request(&self.sock, &req, None))
+    }
+}
+
+static DJ_SIGNAL_ABORT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_dj_signal(_sig: libc::c_int) {
+    DJ_SIGNAL_ABORT.store(true, Ordering::Release);
+}
+
+fn emit_stream_json(val: &Value) {
+    if let Ok(line) = serde_json::to_string(val) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn emit_agent_stream_event(ev: &AgentEvent) {
+    match ev {
+        AgentEvent::Status(text) => emit_stream_json(&json!({ "type": "status", "text": text })),
+        AgentEvent::ThinkingDelta(delta) => emit_stream_json(&json!({ "type": "thinking", "delta": delta })),
+        AgentEvent::TextDelta(delta) => emit_stream_json(&json!({ "type": "text", "delta": delta })),
+        AgentEvent::ToolStart { summary } => emit_stream_json(&json!({ "type": "tool_start", "summary": summary })),
+        AgentEvent::ToolEnd { ok, summary } => {
+            emit_stream_json(&json!({ "type": "tool_end", "ok": ok, "summary": summary }));
+        }
+        AgentEvent::SleepTick { remaining_secs, bars, note } => {
+            emit_stream_json(&json!({
+                "type": "sleep_tick",
+                "remainingSeconds": remaining_secs,
+                "bars": bars,
+                "note": note,
+            }));
+        }
+        AgentEvent::SleepDone => emit_stream_json(&json!({ "type": "sleep_done" })),
+        AgentEvent::Aborted => emit_stream_json(&json!({ "type": "aborted" })),
+        AgentEvent::Error(err) => emit_stream_json(&json!({ "type": "error", "error": err })),
+        AgentEvent::HistoryUpdate(_) | AgentEvent::ModelUnavailable(_) | AgentEvent::Done { .. } => {}
+    }
+}
+
+fn load_history_file(path: Option<&Path>) -> Vec<Value> {
+    let Some(p) = path else { return Vec::new() };
+    let Ok(raw) = fs::read_to_string(p) else { return Vec::new() };
+    serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default()
+}
+
+fn save_history_file(path: Option<&Path>, history: &[Value]) {
+    if let Some(p) = path
+        && let Ok(bytes) = serde_json::to_vec(history)
+    {
+        let _ = atomic_write(p, &bytes);
+    }
+}
+
+fn play_offline_preset_via_socket(sock: &Path, prompt: &str, studio_state: &Value) -> Result<Value, String> {
+    let prev_title = studio_state.get("title").and_then(Value::as_str).unwrap_or("");
+    let playing = studio_state.get("playbackState").and_then(Value::as_str) == Some("playing");
+    let prev_bpm = studio_state
+        .get("bpm")
+        .and_then(Value::as_u64)
+        .and_then(|b| u16::try_from(b).ok())
+        .or_else(|| studio_state.get("activeCode").and_then(Value::as_str).and_then(extract_bpm));
+    let exclude = if playing && !prev_title.is_empty() { Some(prev_title) } else { None };
+    let matched = match_offline_preset(prompt, exclude);
+    let transition = if !playing {
+        "cut"
+    } else if prev_bpm.is_some_and(|b| b.abs_diff(matched.bpm) <= 4) {
+        "blend"
+    } else {
+        "handoff"
+    };
+    let req = json!({
+        "cmd": "play",
+        "code": matched.code,
+        "title": matched.title,
+        "transition": transition,
+    });
+    let res = send_request(sock, &req, Some(play_timeout(transition, None)))?;
+    let reply = format!("No local model or coding agent — playing preset \"{}\" ({} BPM).", matched.title, matched.bpm);
+    Ok(json!({
+        "backend": "preset",
+        "model": "Offline · presets",
+        "preset": { "id": matched.id, "title": matched.title, "bpm": matched.bpm },
+        "reply": reply,
+        "state": res.get("state").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dj_with(
+    sock: &Path,
+    locator: &ModelLocator,
+    fallback_agent: Option<DefaultOmarchyAgent>,
+    backend: DjBackend,
+    once: bool,
+    stream_json: bool,
+    session_id: Option<&str>,
+    history_file: Option<&Path>,
+    prompt: &str,
+    control: &Arc<SessionControl>,
+) -> Result<Value, String> {
+    let mut studio_state = send_request(sock, &json!({ "cmd": "state" }), Some(DEFAULT_TIMEOUT))?;
+    if once {
+        studio_state["autoEvolve"] = json!(false);
+    }
+
+    let mut history = load_history_file(history_file);
+    let executor = SocketToolExecutor { sock: sock.to_path_buf(), once };
+
+    let try_cloud_reason: Option<String> = if backend == DjBackend::Cloud {
+        Some("No coding agent available for cloud DJ mode.".to_string())
+    } else {
+        let mut unavailable: Option<String> = None;
+        let mut finished: Option<(String, String, Vec<Value>)> = None;
+        let mut failed: Option<String> = None;
+        let mut aborted = false;
+
+        run_turn(locator, history.clone(), prompt, &executor, control, &mut |ev| {
+            if stream_json {
+                emit_agent_stream_event(&ev);
+            }
+            match ev {
+                AgentEvent::ModelUnavailable(reason) => unavailable = Some(reason),
+                AgentEvent::HistoryUpdate(updated) => {
+                    history = updated;
+                    save_history_file(history_file, &history);
+                }
+                AgentEvent::Done { reply, model, history: final_hist } => {
+                    finished = Some((reply, model, final_hist));
+                }
+                AgentEvent::Aborted => aborted = true,
+                AgentEvent::Error(err) => failed = Some(err),
+                _ => {}
+            }
+        });
+
+        if let Some((reply, model, final_hist)) = finished {
+            save_history_file(history_file, &final_hist);
+            let out = json!({
+                "backend": "local",
+                "model": model,
+                "reply": reply,
+            });
+            if stream_json {
+                emit_stream_json(&json!({
+                    "type": "done",
+                    "backend": "local",
+                    "model": out["model"],
+                    "reply": out["reply"],
+                }));
+            }
+            return Ok(out);
+        }
+        if aborted || control.is_aborted() {
+            return Err("aborted".to_string());
+        }
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        match unavailable {
+            Some(reason) if backend == DjBackend::Local => {
+                let fallback = play_offline_preset_via_socket(sock, prompt, &studio_state)?;
+                if stream_json {
+                    emit_stream_json(&json!({
+                        "type": "done",
+                        "backend": "preset",
+                        "model": fallback["model"],
+                        "reply": fallback["reply"],
+                        "reason": reason,
+                    }));
+                }
+                return Ok(fallback);
+            }
+            other => other,
+        }
+    };
+
+    if try_cloud_reason.is_some() {
+        if control.is_aborted() {
+            return Err("aborted".to_string());
+        }
+        if let Some(agent) = fallback_agent {
+            let display = agent.display_name().to_string();
+            let algorave_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("algorave"));
+            match run_omarchy_agent_turn(
+                &agent,
+                prompt,
+                &studio_state,
+                &algorave_bin,
+                sock,
+                session_id,
+                control,
+                &mut |ev| {
+                    if stream_json {
+                        emit_agent_stream_event(&ev);
+                    }
+                },
+            ) {
+                Ok(res) => {
+                    let mut out = json!({
+                        "backend": "cloud",
+                        "model": display,
+                        "reply": res.reply,
+                    });
+                    if let Some(sid) = res.session_id {
+                        out["sessionId"] = json!(sid);
+                    }
+                    if stream_json {
+                        let mut done = json!({
+                            "type": "done",
+                            "backend": "cloud",
+                            "model": out["model"],
+                            "reply": out["reply"],
+                        });
+                        if let Some(sid) = out.get("sessionId") {
+                            done["sessionId"] = sid.clone();
+                        }
+                        emit_stream_json(&done);
+                    }
+                    return Ok(out);
+                }
+                Err(err) if err == "aborted" || control.is_aborted() => {
+                    if stream_json {
+                        emit_stream_json(&json!({ "type": "aborted" }));
+                    }
+                    return Err("aborted".to_string());
+                }
+                Err(err) => {
+                    if stream_json {
+                        emit_stream_json(&json!({ "type": "error", "error": err }));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let fallback = play_offline_preset_via_socket(sock, prompt, &studio_state)?;
+        if stream_json {
+            emit_stream_json(&json!({
+                "type": "done",
+                "backend": "preset",
+                "model": fallback["model"],
+                "reply": fallback["reply"],
+            }));
+        }
+        return Ok(fallback);
+    }
+
+    Err("AI DJ turn ended without a result.".to_string())
+}
+
+fn run_dj(args: &[String]) -> i32 {
+    if has_help_flag(args) {
+        println!("{}", subcommand_help("dj").unwrap());
+        return 0;
+    }
+    let parsed = match parse_dj_args(args) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let prompt = match read_prompt_arg(parsed.prompt_arg.as_deref()) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+
+    let backend = parsed.backend.unwrap_or_else(|| Store::open_default().load_prefs().dj_backend);
+    let sock = socket_path();
+    let locator = ModelLocator::from_env();
+    let fallback_agent = discover_default_omarchy_agent();
+    let control = SessionControl::new();
+
+    DJ_SIGNAL_ABORT.store(false, Ordering::Release);
+    // SAFETY: `on_dj_signal` only performs an async-signal-safe atomic store.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_dj_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_dj_signal as *const () as libc::sighandler_t);
+    }
+    let watch_done = Arc::new(AtomicBool::new(false));
+    let watch_done_bg = Arc::clone(&watch_done);
+    let watch_ctrl = Arc::clone(&control);
+    let watcher = std::thread::spawn(move || {
+        while !watch_done_bg.load(Ordering::Acquire) {
+            if DJ_SIGNAL_ABORT.load(Ordering::Acquire) {
+                watch_ctrl.abort();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    });
+
+    let res = run_dj_with(
+        &sock,
+        &locator,
+        fallback_agent,
+        backend,
+        parsed.once,
+        parsed.stream_json,
+        parsed.session_id.as_deref(),
+        parsed.history_file.as_deref(),
+        &prompt,
+        &control,
+    );
+
+    watch_done.store(true, Ordering::Release);
+    let _ = watcher.join();
+
+    match res {
+        Ok(val) => {
+            if parsed.stream_json {
+                0
+            } else {
+                print_json(&val)
+            }
+        }
+        Err(e) => {
+            if parsed.stream_json && e != "aborted" {
+                emit_stream_json(&json!({ "type": "error", "error": e }));
+            }
+            fail(e)
+        }
+    }
+}
+
 // ── Agent Skill Installer (exact Lastbook convention) ────────────────────────
 
 fn home_dir() -> io::Result<PathBuf> {
@@ -901,13 +1505,116 @@ mod tests {
         assert!(unknown_command_message("genres").contains("Try: algorave guide genres"));
         assert!(unknown_command_message("bogus").contains("Try: algorave --help"));
 
-        for cmd in ["open", "status", "state", "stop", "validate", "play", "sleep", "guide", "presets", "skill"] {
+        for cmd in ["open", "status", "state", "stop", "validate", "play", "sleep", "dj", "guide", "presets", "skill"] {
             let h = subcommand_help(cmd).expect("subcommand help missing");
             assert!(h.contains("Usage:"), "{cmd} help should start with Usage");
             assert!(!h.contains('\x1b'), "{cmd} help must contain no ANSI");
         }
+        assert!(unknown_command_message("compose").contains("Try: algorave dj"));
         assert_eq!(run_open(&args(&["--help"])), 0);
         assert_eq!(run_open(&args(&["extra"])), 1);
+    }
+
+    #[test]
+    fn resolves_macos_app_bundle_and_fallbacks_deterministically() {
+        let dir = TempDir::new().unwrap();
+        let apps = dir.path().join("Applications");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        // Fallback to LaunchServices app name when no bundle exists.
+        assert_eq!(
+            resolve_macos_app_target(None, Some(Path::new("/usr/local/bin/algorave")), Some(&home), &apps),
+            MacAppTarget::AppName("Algorave".to_string())
+        );
+
+        // User ~/Applications/Algorave.app discovered next.
+        let user_app = home.join("Applications/Algorave.app");
+        fs::create_dir_all(&user_app).unwrap();
+        assert_eq!(
+            resolve_macos_app_target(None, Some(Path::new("/usr/local/bin/algorave")), Some(&home), &apps),
+            MacAppTarget::Bundle(user_app.clone())
+        );
+
+        // System /Applications/Algorave.app beats ~/Applications.
+        let sys_app = apps.join("Algorave.app");
+        fs::create_dir_all(&sys_app).unwrap();
+        assert_eq!(
+            resolve_macos_app_target(None, Some(Path::new("/usr/local/bin/algorave")), Some(&home), &apps),
+            MacAppTarget::Bundle(sys_app)
+        );
+
+        // Enclosing .app bundle of Helpers/algorave wins over /Applications.
+        let custom_app = dir.path().join("Custom/Algorave.app");
+        let helper_exe = custom_app.join("Contents/Helpers/algorave");
+        fs::create_dir_all(helper_exe.parent().unwrap()).unwrap();
+        assert_eq!(
+            resolve_macos_app_target(None, Some(&helper_exe), Some(&home), &apps),
+            MacAppTarget::Bundle(custom_app)
+        );
+
+        // Explicit ALGORAVE_APP override wins over everything.
+        assert_eq!(
+            resolve_macos_app_target(Some("/opt/Algorave.app"), Some(&helper_exe), Some(&home), &apps),
+            MacAppTarget::Bundle(PathBuf::from("/opt/Algorave.app"))
+        );
+        assert_eq!(
+            resolve_macos_app_target(Some("Algorave Beta"), Some(&helper_exe), Some(&home), &apps),
+            MacAppTarget::AppName("Algorave Beta".to_string())
+        );
+    }
+
+    #[test]
+    fn dj_args_parser_and_offline_socket_fallback_work_end_to_end() {
+        use crate::control::ControlServer;
+        use std::sync::Mutex;
+
+        let parsed = parse_dj_args(&args(&["--backend", "local", "--once", "--stream-json", "acid rave"])).unwrap();
+        assert_eq!(parsed.backend, Some(DjBackend::Local));
+        assert!(parsed.once);
+        assert!(parsed.stream_json);
+        assert_eq!(parsed.prompt_arg.as_deref(), Some("acid rave"));
+
+        let bad = parse_dj_args(&args(&["--backend", "mars", "acid"])).unwrap_err();
+        assert!(bad.contains("Try: algorave dj"));
+
+        // Offline preset fallback plays the matching preset over the control socket.
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("control.sock");
+        let played_title = Arc::new(Mutex::new(String::new()));
+        let played_ref = Arc::clone(&played_title);
+        let _srv = ControlServer::start(
+            sock.clone(),
+            Arc::new(move |req| match req.get("cmd").and_then(Value::as_str) {
+                Some("state") => Ok(json!({
+                    "playbackState": "stopped",
+                    "title": "",
+                    "bpm": 120,
+                    "activeCode": "",
+                    "autoEvolve": true,
+                })),
+                Some("play") => {
+                    let title = req.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                    *played_ref.lock().unwrap() = title.clone();
+                    Ok(json!({
+                        "message": format!("Playing \"{title}\"."),
+                        "state": { "playbackState": "playing", "title": title }
+                    }))
+                }
+                _ => Err("unexpected".to_string()),
+            }),
+        )
+        .unwrap();
+
+        let loc = ModelLocator::for_test(dir.path().to_path_buf(), "/bin/true".to_string());
+        let ctrl = SessionControl::with_sleep_scale(0.01);
+        let out =
+            run_dj_with(&sock, &loc, None, DjBackend::Auto, true, false, None, None, "squelching 303 acid", &ctrl)
+                .unwrap();
+        assert_eq!(out["backend"], json!("preset"));
+        assert_eq!(out["preset"]["id"], json!("acid-basement"));
+        assert_eq!(*played_title.lock().unwrap(), "Acid 303 Basement");
     }
 
     #[test]
@@ -987,6 +1694,7 @@ mod tests {
             "algorave validate",
             "algorave play",
             "algorave sleep",
+            "algorave dj",
             "algorave stop",
             "algorave open",
         ] {

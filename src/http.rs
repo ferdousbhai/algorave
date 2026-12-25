@@ -213,6 +213,16 @@ fn validate_outgoing(method: &str, target: &str, host: &str, headers: &[(&str, &
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPALIVE;
+#[cfg(not(target_os = "macos"))]
+const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPIDLE;
+
+#[cfg(target_os = "macos")]
+const POLL_RDHUP: libc::c_short = 0;
+#[cfg(not(target_os = "macos"))]
+const POLL_RDHUP: libc::c_short = libc::POLLRDHUP;
+
 fn enable_tcp_keepalive(socket: &TcpStream) {
     let fd = socket.as_raw_fd();
     let one: libc::c_int = 1;
@@ -223,7 +233,7 @@ fn enable_tcp_keepalive(socket: &TcpStream) {
     // SAFETY: `fd` is a valid open socket owned by `socket` and each optval points to a `c_int`.
     unsafe {
         let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const one).cast(), len);
-        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, (&raw const idle).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, TCP_KEEPIDLE_OPT, (&raw const idle).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (&raw const interval).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, (&raw const count).cast(), len);
     }
@@ -750,13 +760,13 @@ fn pooled_conn_alive(reader: &BufReader<Connection>) -> bool {
         return false;
     }
     let fd = reader.get_ref().socket().as_raw_fd();
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | POLL_RDHUP, revents: 0 };
     // SAFETY: `fd` is owned by `reader` for this non-blocking check.
     let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
     if ready == 0 {
         return true;
     }
-    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | POLL_RDHUP) != 0 {
         return false;
     }
     if pfd.revents & libc::POLLIN != 0 {
@@ -935,6 +945,7 @@ pub(crate) struct TestHttpServer {
 
 #[cfg(test)]
 pub(crate) struct TestHttpRequest {
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     stream: TcpStream,
 }
@@ -986,22 +997,28 @@ fn read_test_request(stream: TcpStream) -> TestHttpRequest {
         }
     }
     let head_str = String::from_utf8_lossy(&head);
-    let content_len: usize = head_str
+    let headers: Vec<(String, String)> = head_str
         .lines()
         .skip(1)
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse().ok())
-        .unwrap_or(0);
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let content_len: usize =
+        headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         let _ = reader.read_exact(&mut body);
     }
-    TestHttpRequest { body, stream: reader.into_inner() }
+    TestHttpRequest { headers, body, stream: reader.into_inner() }
 }
 
 #[cfg(test)]
 impl TestHttpRequest {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        let target = name.to_ascii_lowercase();
+        self.headers.iter().find(|(k, _)| k == &target).map(|(_, v)| v.as_str())
+    }
+
     pub(crate) fn respond(mut self, status: u16, content_type: &str, body: &[u8]) {
         let reason = match status {
             200 => "OK",

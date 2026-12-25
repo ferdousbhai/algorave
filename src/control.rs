@@ -41,18 +41,81 @@ pub fn play_timeout(transition: &str, cycles: Option<u32>) -> Duration {
     Duration::from_secs(engine_deadline_secs.saturating_add(DEFAULT_TIMEOUT.as_secs()))
 }
 
-/// Returns the private control socket path (`ALGORAVE_SOCKET`, else `$XDG_RUNTIME_DIR/algorave/control.sock`).
+/// Returns the private control socket path:
+/// 1. `ALGORAVE_SOCKET` if explicitly set and non-empty
+/// 2. `$XDG_RUNTIME_DIR/algorave/control.sock` when `XDG_RUNTIME_DIR` is set to an absolute path
+/// 3. `<temp_dir>/algorave-<uid>/control.sock` (`$TMPDIR` or macOS `_CS_DARWIN_USER_TEMP_DIR` / `/tmp`)
+///
+/// Matches Swift `AlgoraveCore.ControlSocket.defaultPath()` byte-for-byte so `Algorave.app`
+/// and the `algorave` CLI agree in Finder, LaunchAgents, Terminal, and Ghost E2B.
 pub fn socket_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("ALGORAVE_SOCKET")
-        && !explicit.trim().is_empty()
-    {
-        return PathBuf::from(explicit);
+    let explicit = std::env::var("ALGORAVE_SOCKET").ok();
+    let runtime = crate::xdg::runtime_dir();
+    let temp = platform_temp_dir();
+    // SAFETY: `getuid` has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    resolve_socket_path(explicit.as_deref(), runtime.as_deref(), &temp, uid)
+}
+
+pub fn resolve_socket_path(explicit: Option<&str>, runtime_dir: Option<&Path>, temp_dir: &Path, uid: u32) -> PathBuf {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
     }
-    if let Some(runtime) = crate::xdg::runtime_dir() {
+    if let Some(runtime) = runtime_dir
+        && runtime.is_absolute()
+    {
         return runtime.join("algorave").join("control.sock");
     }
-    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-    std::env::temp_dir().join(format!("algorave-{user}")).join("control.sock")
+    normalize_temp_base(temp_dir).join(format!("algorave-{uid}")).join("control.sock")
+}
+
+fn normalize_temp_base(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() { PathBuf::from("/") } else { PathBuf::from(trimmed) }
+}
+
+fn platform_temp_dir() -> PathBuf {
+    if let Some(raw) = std::env::var_os("TMPDIR") {
+        let path = Path::new(&raw);
+        if path.is_absolute() {
+            return normalize_temp_base(path);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(darwin_tmp) = darwin_user_temp_dir() {
+        return normalize_temp_base(&darwin_tmp);
+    }
+    normalize_temp_base(&std::env::temp_dir())
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `buf` is valid writable storage of `buf.len()` bytes for POSIX `confstr`.
+    let len = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len()) };
+    if len == 0 || len > buf.len() {
+        return None;
+    }
+    let slice = &buf[..len.saturating_sub(1)];
+    if slice.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(OsStr::from_bytes(slice));
+    path.is_absolute().then_some(path)
+}
+
+pub fn not_running_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "algorave open && sleep 1 && algorave status"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "nohup algorave >/dev/null 2>&1 & sleep 1 && algorave status"
+    }
 }
 
 /// Checks whether a live Algorave studio window is currently accepting control commands.
@@ -64,9 +127,8 @@ pub fn is_running(path: &Path) -> bool {
 /// Pass `None` for `read_timeout` on interruptible waits (`sleep`) whose lifetime is governed
 /// by the studio (EOF is still returned immediately if the studio exits).
 pub fn send_request(path: &Path, request: &Value, read_timeout: Option<Duration>) -> Result<Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|_| {
-        "studio window is not running (nothing played/changed). Try: nohup algorave >/dev/null 2>&1 & sleep 1 && algorave status".to_string()
-    })?;
+    let mut stream = UnixStream::connect(path)
+        .map_err(|_| format!("studio window is not running (nothing played/changed). Try: {}", not_running_hint()))?;
     let _ = stream.set_read_timeout(read_timeout);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -90,16 +152,19 @@ pub fn send_request(path: &Path, request: &Value, read_timeout: Option<Duration>
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub type RequestHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
-/// RAII listener bound by the running Algorave GTK window.
+/// RAII listener bound by the running Algorave studio window.
 /// Uses blocking `accept()` (zero idle wakeups) woken cleanly by self-connect on `Drop`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct ControlServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl ControlServer {
     pub fn start(path: PathBuf, handler: RequestHandler) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
@@ -161,6 +226,7 @@ impl Drop for ControlServer {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn handle_client(mut stream: UnixStream, handler: RequestHandler) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -263,5 +329,27 @@ mod tests {
         assert!(t32 > t16);
         assert!(t64 > t32);
         assert!(t64 >= Duration::from_secs(260));
+    }
+
+    #[test]
+    fn resolve_socket_path_matches_cross_platform_contract() {
+        let tmp = Path::new("/var/folders/ab/cd12345/T/");
+        assert_eq!(
+            resolve_socket_path(Some(" /tmp/custom.sock "), Some(Path::new("/run/user/1000")), tmp, 501),
+            PathBuf::from("/tmp/custom.sock")
+        );
+        assert_eq!(
+            resolve_socket_path(None, Some(Path::new("/run/user/1000")), tmp, 1000),
+            PathBuf::from("/run/user/1000/algorave/control.sock")
+        );
+        // Without XDG_RUNTIME_DIR (macOS default): strips trailing slash and uses numeric UID.
+        assert_eq!(
+            resolve_socket_path(None, None, tmp, 501),
+            PathBuf::from("/var/folders/ab/cd12345/T/algorave-501/control.sock")
+        );
+        assert_eq!(
+            resolve_socket_path(Some(""), None, Path::new("/tmp"), 501),
+            PathBuf::from("/tmp/algorave-501/control.sock")
+        );
     }
 }

@@ -2345,10 +2345,18 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             });
 
             let note_tick = note.clone();
+            let ctrl_tick = ctrl.clone();
             let (slept_secs, wake) = ctrl.wait_for(target_secs, |rem| {
                 let status_text = format_sleep_status("External DJ", rem, resolved_bars, &note_tick);
+                let expected = ctrl_tick.clone();
                 glib::MainContext::default().invoke(move || {
-                    if let Some(s) = LIVE_STUDIOS.with(|m| m.borrow().get(&studio_key).and_then(Weak::upgrade)) {
+                    if let Some(s) = LIVE_STUDIOS.with(|m| m.borrow().get(&studio_key).and_then(Weak::upgrade))
+                        && s.state
+                            .borrow()
+                            .external_sleep_control
+                            .as_ref()
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &expected))
+                    {
                         s.next_change_btn.set_visible(true);
                         s.dj_status_label.set_label(&status_text);
                     }

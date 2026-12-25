@@ -1,30 +1,31 @@
 ---
 name: algorave
-description: Live-code music and DJ continuous time-aware Strudel sets through the native Omarchy Algorave studio via the algorave CLI. Use when asked to make music, play an algorave set, live-code Strudel patterns, evolve or steer the currently playing groove, or DJ a long session when no local model is running.
+description: Live-code music and DJ continuous time-aware Strudel sets through the native Algorave studio (Omarchy Linux and Apple Silicon macOS) via the algorave CLI. Use when asked to make music, play an algorave set, live-code Strudel patterns, evolve or steer the currently playing groove, or DJ a long session when no local model is running.
 ---
 
 # Algorave
 
-Control the native Omarchy Strudel studio (`@strudel/core` + `superdough`) via `algorave` (JSON on stdout, Markdown for `guide`/`skill`, 1-line stderr with `Try:` on error; exit `0` ok / `1` error).
+Control the native Algorave Strudel studio (`@strudel/core` + `superdough`, GTK 4 on Omarchy and SwiftUI `Algorave.app` on macOS) via `algorave` (JSON on stdout, Markdown for `guide`/`skill`, 1-line stderr with `Try:` on error; exit `0` ok / `1` error).
 
 ## Quick Reference
 
 | Task | Command |
 |---|---|
 | Check studio & model | `algorave status` |
-| Launch studio window | `algorave open` (or `nohup algorave >/dev/null 2>&1 &`) |
+| Launch studio window | `algorave open` (macOS launches `Algorave.app`; on Linux background with `nohup algorave >/dev/null 2>&1 &`) |
 | Inspect live state | `algorave state` |
 | Strudel craft guides | `algorave guide [genres\|vocabulary\|composition\|transitions\|presets]` |
 | Verified presets (compact) | `algorave presets [--q QUERY] [--limit N] [--with-code]` |
 | Dry-run validate code | `algorave validate 'CODE'` (or `-` via stdin; plays no audio) |
 | Play / crossfade (audio) | `algorave play --title "NAME" [--transition blend\|handoff\|cut] [--cycles N] 'CODE'` (or `-`) |
 | Hold in real time | `algorave sleep [--bars 16 \| --seconds 35] [--note "TEXT"]` |
+| Run built-in AI DJ | `algorave dj [--backend auto\|local\|cloud] [--once] "VIBE OR PROMPT"` |
 | Silence playback | `algorave stop` |
 | Install/remove skill | `algorave skill [install\|uninstall]` |
 
 ## Live DJ Loop
 
-1. Run `algorave status`. If `"running": false`, launch `nohup algorave >/dev/null 2>&1 &`, wait ~1s, and verify `algorave state`.
+1. Run `algorave status`. If `"running": false`, launch `algorave open` on macOS (or `nohup algorave >/dev/null 2>&1 &` on Linux), wait ~1s, and verify `algorave state`.
 2. Read `algorave guide genres` once for tested blueprints (or `vocabulary` / `composition` / `transitions`).
 3. Start fast with `algorave play --title "Opening" --transition cut - <<'EOF' ... EOF` (pipe via `-` to avoid quoting issues). Only call `play` when the user wants audio.
 4. Pace in real time with `algorave sleep --bars 16 --note "Letting groove lock in"` (`24–32` bars for hypnotic sections). On return inspect `wokenBy`:

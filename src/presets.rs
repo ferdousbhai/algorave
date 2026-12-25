@@ -29,11 +29,13 @@ pub struct PresetCatalog {
     pub patterns: Vec<PresetPattern>,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct LiveNudge {
     pub label: &'static str,
     pub prompt: &'static str,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const LIVE_NUDGES: &[LiveNudge] = &[
     LiveNudge {
         label: "Evolve",
@@ -109,6 +111,7 @@ pub fn extract_bpm(code: &str) -> Option<u16> {
 }
 
 /// Extract beats per bar from `.cpm(bpm/beats)` (e.g. `3` for 3/4, `9` for 9/8, `12` for 12/8; `4` otherwise).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn extract_beats_per_bar(code: &str) -> u8 {
     let Some(idx) = code.rfind(".cpm(") else { return 4 };
     let rest = &code[idx + 5..];

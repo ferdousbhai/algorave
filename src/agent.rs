@@ -85,6 +85,7 @@ impl SessionControl {
         self.abort.load(Ordering::Acquire)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_sleeping(&self) -> bool {
         self.sleeping.load(Ordering::Relaxed)
     }
@@ -105,6 +106,7 @@ impl SessionControl {
         self.http_abort.abort();
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn wake(&self, reason: WakeReason) {
         if let Ok(mut g) = self.inner.lock() {
             g.wake_reason = Some(reason);
@@ -112,6 +114,7 @@ impl SessionControl {
         self.cvar.notify_all();
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn steer(&self, message: impl Into<String>) {
         if let Ok(mut g) = self.inner.lock() {
             g.steer_message = Some(message.into());
@@ -188,23 +191,32 @@ impl SessionControl {
     }
 }
 
-/// Returns `(HH:MM, time_of_day_label)` in the user's local timezone.
+/// Returns `(HH:MM, time_of_day_label)` in the user's local timezone without third-party crates.
 pub fn local_clock_info() -> (String, &'static str) {
-    if let Ok(now) = gtk::glib::DateTime::now_local() {
-        let hour = now.hour();
-        let label = match hour {
-            0..=4 => "late night",
-            5..=7 => "early morning",
-            8..=11 => "morning",
-            12..=16 => "afternoon",
-            17..=20 => "evening",
-            _ => "night",
-        };
-        let hhmm = now.format("%H:%M").map(|s| s.to_string()).unwrap_or_else(|_| format!("{hour:02}:00"));
-        (hhmm, label)
-    } else {
-        ("00:00".to_string(), "night")
+    let mut now: libc::time_t = 0;
+    // SAFETY: `now` is a valid writable `time_t`.
+    unsafe {
+        libc::time(&raw mut now);
     }
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `now` and `tm` are valid pointers for POSIX `localtime_r`.
+    let ptr = unsafe { libc::localtime_r(&raw const now, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return ("00:00".to_string(), "night");
+    }
+    // SAFETY: `localtime_r` returned non-null, initializing `tm`.
+    let tm = unsafe { tm.assume_init() };
+    let hour = tm.tm_hour.clamp(0, 23);
+    let min = tm.tm_min.clamp(0, 59);
+    let label = match hour {
+        0..=4 => "late night",
+        5..=7 => "early morning",
+        8..=11 => "morning",
+        12..=16 => "afternoon",
+        17..=20 => "evening",
+        _ => "night",
+    };
+    (format!("{hour:02}:{min:02}"), label)
 }
 
 /// Computes requested wait duration (in seconds) and optional bar count from tool/CLI args and live state.
@@ -292,6 +304,13 @@ pub trait ToolExecutor: Send + Sync {
         cycles: Option<u32>,
     ) -> Result<(String, Option<Value>), String> {
         self.play_pattern(code, title, transition, cycles).map(|msg| (msg, None))
+    }
+
+    /// Optional external sleep delegation (used by `algorave dj` / macOS `Algorave.app` over the
+    /// Unix control socket so the studio renders the countdown and wakes the hold on steer/Next).
+    /// Returning `None` runs the default in-process `SessionControl::wait_for` hold.
+    fn hold_sleep(&self, _bars: Option<u32>, _seconds: Option<f64>, _note: &str) -> Option<Result<Value, String>> {
+        None
     }
 }
 
@@ -654,6 +673,39 @@ fn execute_play_tool(
 
     let req_bars = explicit_hold_bars.filter(|&b| b > 0);
     let req_secs = explicit_hold_secs.filter(|&s| s > 0.0);
+
+    if let Some(external_res) = executor.hold_sleep(req_bars, req_secs, &note) {
+        on_event(AgentEvent::SleepDone);
+        if control.is_aborted() {
+            return PlayOutcome::Aborted;
+        }
+        let mut payload = match external_res {
+            Ok(val) => val,
+            Err(err) => return PlayOutcome::error(err),
+        };
+        let woken_by = payload.get("wokenBy").and_then(Value::as_str).unwrap_or("elapsed").to_string();
+        if woken_by == "stopped" {
+            return PlayOutcome::Aborted;
+        }
+        let stop_session = woken_by == "auto_evolve_disabled";
+        let slept_secs = payload.get("sleptSeconds").and_then(Value::as_f64).unwrap_or(0.0);
+        if let Some(msg) = &played_msg {
+            payload["played"] = json!(msg);
+        } else {
+            payload["held"] = json!(true);
+        }
+        let summary = match woken_by.as_str() {
+            "user_next" => format!("Next requested after {:.0}s", slept_secs.round()),
+            "user_steer" => format!("Steered after {:.0}s", slept_secs.round()),
+            "auto_evolve_disabled" => "Auto-Evolve paused".to_string(),
+            _ => match &played_msg {
+                Some(m) => format!("{m} · held {:.0}s", slept_secs.round()),
+                None => format!("Held {:.0}s", slept_secs.round()),
+            },
+        };
+        return PlayOutcome::Completed { ok: true, output: payload.to_string(), summary, slept: true, stop_session };
+    }
+
     let (target_secs, resolved_bars) = resolve_sleep_duration(req_bars, req_secs, &pre_state);
 
     let (slept_secs, wake) = control.wait_for(target_secs, |remaining_secs| {
