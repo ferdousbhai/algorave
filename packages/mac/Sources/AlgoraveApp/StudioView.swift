@@ -140,7 +140,7 @@ struct StudioView: View {
                             ContentUnavailableView(
                                 "No saved patterns yet",
                                 systemImage: "doc.text",
-                                description: Text("Press ⌘S to keep a pattern you love.")
+                                description: Text("Press ⌘S to save the current pattern.")
                             )
                             .padding(.top, 36)
                         } else {
@@ -321,36 +321,38 @@ struct StudioView: View {
 
     private var djConsoleView: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                if viewModel.djRunning && !viewModel.showNextNowButton {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Text(viewModel.djStatus)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                ForEach(viewModel.djTools) { pill in
-                    Text(pill.summary)
-                        .font(.system(size: 11, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            pill.status == .error ? Color.red.opacity(0.12) : Color.primary.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 5)
-                        )
-                        .foregroundStyle(pill.status == .error ? .red : .secondary)
-                }
-
-                if viewModel.showNextNowButton {
-                    Button("Next now") {
-                        _ = viewModel.wakeDjNow()
+            if !viewModel.djStatus.isEmpty || viewModel.djRunning || !viewModel.djTools.isEmpty || viewModel.showNextNowButton {
+                HStack(spacing: 8) {
+                    if viewModel.djRunning && !viewModel.showNextNowButton {
+                        ProgressView()
+                            .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .help("Wake the live DJ to transition now (⌘E)")
+                    Text(viewModel.djStatus)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    ForEach(viewModel.djTools) { pill in
+                        Text(pill.summary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                pill.status == .error ? Color.red.opacity(0.12) : Color.primary.opacity(0.06),
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                            .foregroundStyle(pill.status == .error ? .red : .secondary)
+                    }
+
+                    if viewModel.showNextNowButton {
+                        Button("Next now") {
+                            _ = viewModel.wakeDjNow()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .help("Wake the live DJ to transition now (⌘E)")
+                    }
                 }
             }
 

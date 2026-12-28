@@ -35,7 +35,7 @@ Control the native Algorave Strudel studio (`@strudel/core` + `superdough`, GTK 
 
 ## Strudel Hard Rules
 
-- **One pure expression**: no `const`/`let`/`var`, no `;`, no `setcpm()`, no `samples()`, no `$:` labels (use `stack(...)`), no `.play()`/`.hush()`.
+- **One pure expression**: omit `const`/`let`/`var`, semicolons, `setcpm()`, `samples()`, `$:` labels (use `stack(...)`), and `.play()`/`.hush()`.
 - **Tempo**: end outer `stack(...)` with `.cpm(bpm/4)` (or `/3` for 3/4).
 - **Verified palette**: synths (`sine`, `triangle`, `sawtooth`, `square`, `supersaw`, `zzfx`, `z_square`, `z_triangle`, `z_sawtooth`, `piano`), banks (`RolandTR909`, `RolandTR808`, `RolandTR707`, `RolandTR727`, `LinnDrum`, `EmuSP12`), Dirt-Samples (`breaks165`, `jungbass`, `bass1`, `bass3`, `jvbass`, `pluck`, `pad`, `gtr`, `sax`, `metal`, `perc`, `crackle`).
 - **Self-repair**: on rejection from `validate`/`play`, follow the exact error + `"did you mean ...?"` hint and retry.

@@ -1,6 +1,6 @@
 # Strudel Vocabulary & Engine Reference
 
-Only use sounds, banks, and methods listed here. Unknown sound names do NOT throw inside Strudel — they silently drop events, so Algorave's validator rejects any name absent from the live registry.
+Only use sounds, banks, and methods listed here. Unknown sound names do NOT throw inside Strudel; they silently drop events, so Algorave's validator rejects any name absent from the live registry.
 
 ## Mini-Notation (inside `"double quotes"` or `` `backticks` ``)
 - `a b c d` — sequence equally within 1 cycle
@@ -31,7 +31,7 @@ Verified machines:
 `RolandTR909`, `RolandTR808`, `RolandTR707`, `RolandTR727`, `RolandTR606`, `RolandTR626`, `RolandTR505`, `RolandCompurhythm78`, `RolandCompurhythm1000`, `RolandR8`, `RolandMC303`, `LinnDrum`, `LinnLM1`, `LinnLM2`, `Linn9000`, `AkaiLinn`, `AkaiMPC60`, `AkaiXR10`, `MPC1000`, `OberheimDMX`, `EmuSP12`, `EmuDrumulator`, `AlesisHR16`, `AlesisSR16`, `BossDR110`, `BossDR220`, `BossDR55`, `BossDR550`, `CasioRZ1`, `CasioSK1`, `CasioVL1`, `KorgDDM110`, `KorgKPR77`, `KorgKR55`, `KorgM1`, `KorgMinipops`, `KorgPoly800`, `KorgT3`, `YamahaRX5`, `YamahaRX21`, `YamahaRY30`, `YamahaRM50`, `RhythmAce`, `SequentialCircuitsDrumtracks`, `SequentialCircuitsTom`, `SimmonsSDS5`, `ViscoSpaceDrum`, `MFB512`.
 
 Banks are patternable: `.bank("<RolandTR909 RolandTR808>")`.
-Without `.bank()`, bare drum names available are: `bd`, `sd`, `sn` (52 snare hits — prefer `sn` over `sd` when bare; inside `.bank(...)` always use `sd`, never `sn`), `hh`, `oh`, `cp`, `clap`, `rim`, `cr`, `lt`, `mt`, `ht`, `cb`, `perc` (NOT `rd`/`sh`/`tb` — those require a bank).
+Without `.bank()`, bare drum names available are: `bd`, `sd`, `sn` (52 snare hits; prefer `sn` over `sd` when bare, and inside `.bank(...)` always use `sd`, never `sn`), `hh`, `oh`, `cp`, `clap`, `rim`, `cr`, `lt`, `mt`, `ht`, `cb`, `perc` (not `rd`/`sh`/`tb`, which require a bank).
 
 ## Sample Palette (Dirt-Samples + Multisampled Piano)
 Grouped by role (pick variants via `:n` or `.n()`, indexes wrap):
@@ -58,11 +58,11 @@ Note: General MIDI `gm_*` soundfonts are NOT loaded. Use `piano`, synths, FM, `s
   - Pitch envelope: `.penv(12).pattack(.01).pdecay(.08)`
 
 ## Pitch, Scales & Chords
-- `note("c2 eb2 g2 bb2")` — note names (`#`/`b` accidentals, octaves `c1..b6`) or MIDI numbers (`48` = `c3`)
-- `n("0 2 4 7").scale("C3:minor")` — scale degrees stay strictly in key. Scales: `major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`, `harmonic minor`, `melodic minor`, `minor:pentatonic`, `major:pentatonic`. Scales are patternable: `.scale("<C3:minor F3:dorian>/4")`.
-- `chord("<Cm9 Fm7 Bb13 Eb^7>").voicing()` — voice-led jazz/house/ambient chords; `.dict("ireal")`, `.anchor("c4")`, `.mode("below"|"above"|"root")`, `.offset(-1..1)`.
-- `.voicing().arp("0 2 1 3")` — arpeggiate active chord tones.
-- `chord("<Cm9 Fm7>").rootNotes(2)` — generate matching bassline roots in octave 2.
+- `note("c2 eb2 g2 bb2")`: note names (`#`/`b` accidentals, octaves `c1..b6`) or MIDI numbers (`48` = `c3`)
+- `n("0 2 4 7").scale("C3:minor")`: scale degrees stay strictly in key. Scales: `major`, `minor`, `dorian`, `phrygian`, `lydian`, `mixolydian`, `locrian`, `harmonic minor`, `melodic minor`, `minor:pentatonic`, `major:pentatonic`. Scales are patternable: `.scale("<C3:minor F3:dorian>/4")`.
+- `chord("<Cm9 Fm7 Bb13 Eb^7>").voicing()`: voice-led jazz/house/ambient chords; `.dict("ireal")`, `.anchor("c4")`, `.mode("below"|"above"|"root")`, `.offset(-1..1)`.
+- `.voicing().arp("0 2 1 3")`: arpeggiate active chord tones.
+- `chord("<Cm9 Fm7>").rootNotes(2)`: generate matching bassline roots in octave 2.
 - Pitch math: `.add("<0 0 0 12>")`, `.add("0,7")` (fifth stack), `.transpose(semitones)`, `.scaleTranspose(steps)`.
 
 ## Effects Signal Chain (All Patternable — Repeated Calls Override)
@@ -78,7 +78,7 @@ Note: General MIDI `gm_*` soundfonts are NOT loaded. Use `piano`, synths, FM, `s
 - Always use `.rangex(min, max)` for frequency/filter sweeps (exponential hearing): `.lpf(sine.rangex(250, 3200).slow(8))`.
 - Use `.range(min, max)` for linear parameters (gain, pan, fm, resonance).
 - Quantize into melodies: `n(perlin.range(0, 7).floor().segment(8)).scale("D4:dorian")`.
-- Signals sample per event — add `.segment(16)` on sustained notes so filter sweeps stay silky.
+- Signals sample per event; add `.segment(16)` on sustained notes so filter sweeps stay silky.
 
 ## Pattern Transforms
 - Time: `.fast(n)`, `.slow(n)`, `.hurry(n)`, `.early(n)`, `.late(n)`, `.swing(n)`, `.swingBy(amount, subdiv)`, `.iter(n)`, `.iterBack(n)`, `.rev()`, `.palindrome()`, `.linger(frac)`, `.press()`, `.pressBy(frac)`, `.fastGap(n)`, `.ribbon(offset, cycles)`
@@ -87,7 +87,7 @@ Note: General MIDI `gm_*` soundfonts are NOT loaded. Use `piano`, synths, FM, `s
 - Conditionals & Random: `.every(n, fn)`, `.firstOf(n, fn)`, `.lastOf(n, fn)`, `.when(cond, fn)`, `.within(0, 0.5, fn)`, `.inside(n, fn)`, `.outside(n, fn)`, `.chunk(n, fn)`, `.chunkBack(n, fn)`, `.sometimes(fn)`, `.sometimesBy(p, fn)`, `.often(fn)`, `.rarely(fn)`, `.almostAlways(fn)`, `.almostNever(fn)`, `.someCycles(fn)`, `.someCyclesBy(p, fn)`, `.degrade()`, `.degradeBy(p)`, `.undegradeBy(p)`, `.scramble(n)`, `.shuffle(n)`, `.repeatCycles(n)`, `choose(...)`, `chooseCycles(...)`, `wchoose([a, 3], [b, 1])`, `run(n)`, `silence`
 
 ## Hard Engine Rules (Violations Are Rejected)
-1. **Single expression only**: No `const`/`let`/`var`, no semicolons, no `setcpm()`, no `samples()`, no `$:` labels (use `stack(...)`), no `.play()` or `.hush()`. Comments (`//`) and arrow functions (`x => x.rev()`) are allowed.
+1. **Single expression only**: Omit `const`/`let`/`var`, semicolons, `setcpm()`, `samples()`, `$:` labels (use `stack(...)`), and `.play()`/`.hush()`. Comments (`//`) and arrow functions (`x => x.rev()`) are allowed.
 2. **Cumulative event budget <= 512**: Total expansions across `*n`, `!n`, `chop`, `density`, `echo`, `echoWith`, `fast`, `hurry`, `ply`, `run`, `scramble`, `segment`, `shuffle`, `striate`, `stut` must stay <= 512.
 3. **AST budget**: <= 2000 nodes, <= 100 nesting depth (long `.a().b().c()` chains count toward depth).
 4. **No unknown sounds**: Every sound/bank pair must exist in the verified lists above.

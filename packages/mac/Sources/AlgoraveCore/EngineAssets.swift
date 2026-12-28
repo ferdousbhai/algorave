@@ -198,7 +198,7 @@ public enum SamplePathValidator {
             if seg.isEmpty || seg == "." || seg == ".." {
                 return .failure(ControlError("Unsafe sample path segment."))
             }
-            if seg.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) {
+            if seg.unicodeScalars.contains(where: { $0.value <= 0x1F || ($0.value >= 0x7F && $0.value <= 0x9F) }) {
                 return .failure(ControlError("Unsafe control character in sample path."))
             }
             out.append(seg)

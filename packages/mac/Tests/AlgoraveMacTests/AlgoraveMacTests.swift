@@ -150,6 +150,11 @@ final class AlgoraveMacTests: XCTestCase {
 
         server.stop()
         XCTAssertFalse(FileManager.default.fileExists(atPath: sockPath))
+
+        let regularPath = shortDir.appendingPathComponent("keep.txt").path
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: regularPath))
+        XCTAssertThrowsError(try ControlSocketServer(path: regularPath) { _ in .success([:]) })
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: regularPath)), Data("keep".utf8))
     }
 
     func testSamplePathValidatorRejectsTraversalAndResolvesPinnedCommits() {

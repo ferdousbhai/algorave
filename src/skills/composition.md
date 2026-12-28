@@ -1,6 +1,6 @@
 # Algorave & Strudel Musical Craft
 
-Write music that makes heads nod in a dark room — never lifeless demos, sterile arpeggio drills, or static pad loops.
+Write music that makes heads nod in a dark room, not lifeless demos, sterile arpeggio drills, or static pad loops.
 
 ## 1. The Four-Layer Architecture
 Strong algorave patterns rarely need more than 4–6 clean voices, each owning its own frequency lane:
@@ -10,7 +10,7 @@ Strong algorave patterns rarely need more than 4–6 clean voices, each owning i
 4. **Melodic Hook / Lead / Texture (800 Hz–6 kHz)**: A memorable phrase with contour and breathing room (`~` rests!), call-and-response across 4–8 bars, or chopped rhythmic ear candy (`breaks165`, `amencutup`, `pluck`, `bleep`, `sax`, `z_square`).
 
 ## 2. Headroom, Punch & Sidechain Pumping
-- Keep individual layer gains in `.gain(0.35..0.85)` — stacking 5 layers at `.gain(1)` clips the master bus.
+- Keep individual layer gains in `.gain(0.35..0.85)`; stacking 5 layers at `.gain(1)` clips the master bus.
 - **Club Sidechain Pump**: Put your kick on `.orbit(1).duckorbit(2).duckdepth(0.75).duckattack(0.16)` and put your bass/pads/chords on `.orbit(2)`. Instant warehouse bounce!
 - **Filter Envelopes Beat Static Filters**: Instead of bare `.s("sawtooth").lpf(800)`, give plucks and acid lines bite:
   `.s("sawtooth").lpf(280).lpenv(4.5).lpd(0.16).lpq(10).ftype("ladder").decay(0.2).sustain(0.1)`

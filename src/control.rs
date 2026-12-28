@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_CONTROL_LINE_BYTES: usize = 4 * 1024 * 1024;
 // Strudel's scheduler clock stays at 0.5 cps (2 s/cycle); .cpm() scales pattern rate instead.
 const SCHEDULER_SECS_PER_CYCLE: u64 = 2;
 // Mirrors engine/src/transitions.ts defaults (DEFAULT_TRANSITION_CYCLES / HANDOFF_TRANSITION_CYCLES).
@@ -172,8 +174,11 @@ impl ControlServer {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
 
-        // Remove stale socket left by an earlier crashed instance (only if nobody is listening).
-        if path.exists() {
+        // Remove stale socket left by an earlier crashed instance (only if it is a socket and nobody is listening).
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.file_type().is_socket() {
+                return Err(format!("refusing to replace non-socket path {}", path.display()));
+            }
             if UnixStream::connect(&path).is_ok() {
                 return Err(format!("another Algorave studio is already listening on {}", path.display()));
             }
@@ -181,7 +186,10 @@ impl ControlServer {
         }
 
         let listener = UnixListener::bind(&path).map_err(|e| format!("bind {}: {e}", path.display()))?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(&path);
+            return Err(format!("chmod 0600 {}: {e}", path.display()));
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
@@ -234,11 +242,14 @@ fn handle_client(mut stream: UnixStream, handler: RequestHandler) {
 
     let mut line = String::new();
     let read_res = {
-        let mut reader = BufReader::new(&stream);
+        let mut reader = BufReader::new((&stream).take((MAX_CONTROL_LINE_BYTES + 1) as u64));
         reader.read_line(&mut line)
     };
     let response = match read_res {
         Ok(0) => return,
+        Ok(n) if n > MAX_CONTROL_LINE_BYTES => {
+            json!({ "ok": false, "error": "control request exceeds size limit" })
+        }
         Ok(_) => match serde_json::from_str::<Value>(line.trim()) {
             Ok(req) => match handler(req) {
                 Ok(result) => json!({ "ok": true, "result": result }),
@@ -329,6 +340,26 @@ mod tests {
         assert!(t32 > t16);
         assert!(t64 > t32);
         assert!(t64 >= Duration::from_secs(260));
+    }
+
+    #[test]
+    fn control_server_sets_owner_only_permissions_and_refuses_non_socket() {
+        let dir = TempDir::new().unwrap();
+        let sock_dir = dir.path().join("algorave");
+        let sock = sock_dir.join("control.sock");
+        {
+            let _srv = ControlServer::start(sock.clone(), Arc::new(|_| Ok(json!({ "ok": true })))).unwrap();
+            let dir_mode = fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+            let sock_mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(sock_mode, 0o600);
+        }
+
+        let regular = dir.path().join("not-a-socket.txt");
+        fs::write(&regular, b"keep me").unwrap();
+        let err = ControlServer::start(regular.clone(), Arc::new(|_| Ok(json!({})))).err().unwrap();
+        assert!(err.contains("non-socket"), "unexpected error: {err}");
+        assert_eq!(fs::read(&regular).unwrap(), b"keep me");
     }
 
     #[test]

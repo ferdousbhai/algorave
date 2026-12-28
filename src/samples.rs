@@ -370,6 +370,10 @@ mod tests {
         for bad in [
             "/samples/dirt/../etc/passwd",
             "/samples/dirt/%2e%2e/secret.wav",
+            "/samples/dirt/bd/..%2f..%2fetc/passwd",
+            "/samples/dirt/bd/a%00b.wav",
+            "/samples/dirt//bd.wav",
+            "/samples/dirt/./bd.wav",
             "/samples/dirt/a\\b.wav",
             "/samples/unknown/bd.wav",
             "/etc/passwd",

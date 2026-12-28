@@ -68,17 +68,24 @@ ALGORAVE_SOCKET="$TMP_QA/offline.sock" ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_
 
 echo "==> QA: external CLI + Unix control socket (status, guide, presets, play, sleep, state, stop)"
 BIN="$ROOT/target/debug/algorave"
-CLI_SOCK="$TMP_QA/cli.sock"
+CLI_HOME="$TMP_QA/cli-env"
+mkdir -p "$CLI_HOME"/{home,config,state,data,cache,runtime}
+chmod 700 "$CLI_HOME/runtime"
+CLI_SOCK="$CLI_HOME/runtime/cli.sock"
 BW_PORT=$((22000 + RANDOM % 10000))
 BW_DISP=":96"
-XDG_RUNTIME_DIR="$TMP_QA" gtk4-broadwayd --address=127.0.0.1 --port="$BW_PORT" "$BW_DISP" >/dev/null 2>&1 &
+XDG_RUNTIME_DIR="$CLI_HOME/runtime" gtk4-broadwayd --address=127.0.0.1 --port="$BW_PORT" "$BW_DISP" >/dev/null 2>&1 &
 BW_PID=$!
 sleep 0.3
 
-env -u DBUS_SESSION_BUS_ADDRESS \
-  XDG_RUNTIME_DIR="$TMP_QA" \
-  GDK_BACKEND=broadway BROADWAY_DISPLAY="$BW_DISP" \
-  ALGORAVE_SOCKET="$CLI_SOCK" ALGORAVE_LLM_URL="none" \
+cli_env() {
+  env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u GTK_THEME -u HYPRLAND_INSTANCE_SIGNATURE \
+    HOME="$CLI_HOME/home" XDG_CONFIG_HOME="$CLI_HOME/config" XDG_STATE_HOME="$CLI_HOME/state" \
+    XDG_DATA_HOME="$CLI_HOME/data" XDG_CACHE_HOME="$CLI_HOME/cache" XDG_RUNTIME_DIR="$CLI_HOME/runtime" \
+    ALGORAVE_SOCKET="$CLI_SOCK" "$@"
+}
+
+cli_env GDK_BACKEND=broadway BROADWAY_DISPLAY="$BW_DISP" ALGORAVE_LLM_URL="none" \
   "$BIN" >/dev/null 2>&1 &
 APP_PID=$!
 
@@ -90,17 +97,17 @@ for _ in $(seq 1 60); do
 done
 [[ -S "$CLI_SOCK" ]] || { echo "QA CLI socket did not appear" >&2; exit 1; }
 
-ALGORAVE_SOCKET="$CLI_SOCK" ALGORAVE_LLM_URL="none" "$BIN" status | python3 -c '
+cli_env ALGORAVE_LLM_URL="none" "$BIN" status | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["running"] is True, d
 assert d["localModel"]["available"] is False, d
 '
-"$BIN" guide genres | grep -q "Warehouse Techno"
-"$BIN" presets | python3 -c 'import json, sys; d = json.load(sys.stdin); assert len(d["patterns"]) >= 12'
-"$BIN" skill | grep -q "algorave sleep"
+cli_env "$BIN" guide genres | grep -q "Warehouse Techno"
+cli_env "$BIN" presets | python3 -c 'import json, sys; d = json.load(sys.stdin); assert len(d["patterns"]) >= 12'
+cli_env "$BIN" skill | grep -q "algorave sleep"
 
-ALGORAVE_SOCKET="$CLI_SOCK" "$BIN" play --title "CLI Acid" --transition cut \
+cli_env "$BIN" play --title "CLI Acid" --transition cut \
   'stack(s("bd*4").bank("RolandTR909").gain(.85), note("c2 eb2").s("sawtooth")).cpm(132/4)' | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
@@ -109,7 +116,7 @@ assert d["state"]["clock"]["beatsPerBar"] == 4, d
 assert "localTime" in d["state"]["clock"], d
 '
 
-ALGORAVE_SOCKET="$CLI_SOCK" "$BIN" sleep --bars 8 --note "QA CLI wait" | python3 -c '
+cli_env "$BIN" sleep --bars 8 --note "QA CLI wait" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["wokenBy"] == "elapsed", d
@@ -117,14 +124,14 @@ assert d["bars"] == 8, d
 assert d["state"]["playbackState"] == "playing", d
 '
 
-ALGORAVE_SOCKET="$CLI_SOCK" ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$BIN" dj --once "calm drumless ambient piano" | python3 -c '
+cli_env ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$BIN" dj --once "calm drumless ambient piano" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert d["backend"] == "preset", d
 assert d["preset"]["id"] == "ambient-drift-keys", d
 '
 
-ALGORAVE_SOCKET="$CLI_SOCK" "$BIN" stop | python3 -c '
+cli_env "$BIN" stop | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 assert "Stopped" in d["message"], d

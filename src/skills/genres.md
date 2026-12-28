@@ -1,6 +1,6 @@
 # Algorave Genre Blueprints & Tested Recipes
 
-Every snippet below is verified against Algorave's live Strudel runtime and sound registry. Use them as structural inspiration — adapt keys, scales, rhythms, and motifs to match the user's prompt rather than copying verbatim.
+Every snippet below is verified against Algorave's live Strudel runtime and sound registry. Use them as structural inspiration: adapt keys, scales, rhythms, and motifs to match the user's prompt rather than copying verbatim.
 
 ## 1. Warehouse Techno (128–136 BPM)
 Key ingredients: 909 four-on-the-floor with 4-bar cutout, metallic high-passed hats, rolling 16th sub/saw rumble bass with slow ladder sweep, offbeat claps.

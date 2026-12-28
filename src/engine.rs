@@ -213,6 +213,17 @@ fn finish_scheme_ok(req: &webkit6::URISchemeRequest, bytes: glib::Bytes, mime: &
     req.finish_with_response(&resp);
 }
 
+fn extract_origin_path(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix(ORIGIN)?;
+    if rest.is_empty() {
+        Some("/")
+    } else if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn register_algorave_scheme(cache: Arc<SampleCache>) {
     SCHEME_REGISTERED.call_once(move || {
         let ctx = webkit6::WebContext::default().expect("WebKit default context");
@@ -238,7 +249,11 @@ fn register_algorave_scheme(cache: Arc<SampleCache>) {
 
         ctx.register_uri_scheme("algorave", move |req| {
             let uri = req.uri().map(|u| u.to_string()).unwrap_or_default();
-            let path = uri.strip_prefix(ORIGIN).unwrap_or("/").to_owned();
+            let Some(path) = extract_origin_path(&uri).map(str::to_owned) else {
+                let mut err = glib::Error::new(gio::IOErrorEnum::PermissionDenied, "Untrusted algorave URI origin");
+                req.finish_error(&mut err);
+                return;
+            };
             if let Some((bytes, mime)) = SampleCache::resolve_embedded(&path) {
                 finish_scheme_ok(req, glib::Bytes::from_static(bytes), mime);
                 return;
@@ -326,7 +341,7 @@ impl AudioEngine {
             if let Some(nav) =
                 decision.downcast_ref::<webkit6::NavigationPolicyDecision>().and_then(|d| d.navigation_action())
                 && let Some(uri) = nav.request().and_then(|r| r.uri())
-                && !uri.starts_with(ORIGIN)
+                && extract_origin_path(&uri).is_none()
             {
                 decision.ignore();
                 return true;
@@ -803,6 +818,17 @@ fn fake_validate_pattern(code: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn extract_origin_path_allows_only_exact_algorave_app_origin() {
+        assert_eq!(extract_origin_path("algorave://app"), Some("/"));
+        assert_eq!(extract_origin_path("algorave://app/"), Some("/"));
+        assert_eq!(extract_origin_path("algorave://app/index.html"), Some("/index.html"));
+        assert_eq!(extract_origin_path("algorave://app/samples/dirt/bd/a.wav?v=1"), Some("/samples/dirt/bd/a.wav?v=1"));
+        assert_eq!(extract_origin_path("algorave://app.evil.com/index.html"), None);
+        assert_eq!(extract_origin_path("algorave://evil/index.html"), None);
+        assert_eq!(extract_origin_path("https://example.com/"), None);
+    }
 
     #[test]
     fn encode_js_object_literal_avoids_double_json_and_escapes_line_separators() {

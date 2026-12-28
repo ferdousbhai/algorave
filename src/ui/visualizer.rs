@@ -27,7 +27,6 @@ struct VisState {
     mid_energy: f64,
     high_energy: f64,
     cycle: f64,
-    bpm: Option<u16>,
     accent: Rgb,
     ink: Rgb,
     danger: Rgb,
@@ -90,7 +89,6 @@ impl Visualizer {
             mid_energy: 0.0,
             high_energy: 0.0,
             cycle: 0.0,
-            bpm: None,
             accent: parse_hex(&tokens.accent).unwrap_or((1.0, 0.84, 0.04)),
             ink: parse_hex(&tokens.text).unwrap_or((0.92, 0.92, 0.96)),
             danger: parse_hex(&tokens.danger).unwrap_or((0.95, 0.35, 0.45)),
@@ -115,7 +113,6 @@ impl Visualizer {
         omui::i18n::bind_label(&status_label, "STOPPED");
         let meta_label =
             gtk::Label::builder().xalign(1.0).css_classes(["caption", "monospace", "dim-label", "numeric"]).build();
-        omui::i18n::bind_label(&meta_label, "Press Play or pick a vibe");
         header.append(&status_label);
         header.append(&meta_label);
 
@@ -157,11 +154,10 @@ impl Visualizer {
         self.area.queue_draw();
     }
 
-    pub fn set_state(&self, playback: PlaybackState, bpm: Option<u16>, cycle: f64) {
+    pub fn set_state(&self, playback: PlaybackState, cycle: f64) {
         {
             let mut st = self.state.borrow_mut();
             st.playback = playback.clone();
-            st.bpm = bpm;
             st.cycle = cycle;
             if !playback.is_active() {
                 st.spectrum.fill(0);
@@ -243,12 +239,10 @@ impl Visualizer {
         let next = {
             let st = self.state.borrow();
             if !st.playback.is_active() {
-                omui::tr("Press Play or pick a vibe")
+                String::new()
             } else {
-                let bpm_str = st.bpm.map(|b| omui::trf("{} BPM", &[&b])).unwrap_or_else(|| omui::tr("120 BPM"));
                 let cyc = format!("{:.1}", st.cycle);
-                let cyc_str = omui::trf("Cycle {}", &[&cyc]);
-                format!("{bpm_str}  ·  {cyc_str}")
+                omui::trf("Cycle {}", &[&cyc])
             }
         };
         let mut st = self.state.borrow_mut();

@@ -79,10 +79,6 @@ struct AIEngineSheetView: View {
                 Label(viewModel.cloudAgentStatusLine, systemImage: viewModel.cloudAgentAvailable ? "checkmark.circle.fill" : "circle.dashed")
                     .foregroundStyle(viewModel.cloudAgentAvailable ? .primary : .secondary)
                     .font(.callout)
-                Text("Control socket: \(viewModel.socketPath)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
             }
 
             HStack {

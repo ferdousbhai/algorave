@@ -40,11 +40,7 @@ const AGENT_SET_LOG_TAIL: usize = 20;
 pub const SHORTCUT_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (
         "Transport",
-        &[
-            ("Ctrl+Return", "Play or apply pattern"),
-            ("Ctrl+.", "Stop playback"),
-            ("Ctrl+E", "Evolve set with local AI now"),
-        ],
+        &[("Ctrl+Return", "Play or apply pattern"), ("Ctrl+.", "Stop playback"), ("Ctrl+E", "Evolve set with AI now")],
     ),
     (
         "Studio",
@@ -136,6 +132,7 @@ pub struct Studio {
 
     // Stage controls
     error_banner: omui::Banner,
+    dj_feed_row: gtk::Box,
     dj_status_label: gtk::Label,
     dj_tools_box: gtk::Box,
     next_change_btn: gtk::Button,
@@ -421,8 +418,12 @@ impl Studio {
         let dj_console =
             gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).css_classes(["dj-console"]).build();
 
-        let dj_feed_row =
-            gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(8).valign(gtk::Align::Center).build();
+        let dj_feed_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         let dj_spinner = omui::spinner();
         dj_spinner.set_visible(false);
         let dj_status_label = gtk::Label::builder()
@@ -433,7 +434,6 @@ impl Studio {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["dj-status-line", "dim-label"])
             .build();
-        omui::i18n::bind_label(&dj_status_label, "Pick a vibe, play a preset, or describe the set you want.");
         let dj_tools_box = gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(4).build();
         let next_change_btn =
             gtk::Button::builder().visible(false).css_classes(["flat", "nudge-chip", "wake-chip"]).build();
@@ -474,7 +474,7 @@ impl Studio {
             .css_classes(["suggested-action", "pill", "transport-pill"])
             .label(omui::tr("Compose"))
             .build();
-        omui::i18n::bind_tooltip(&send_button, "Ask the local AI DJ to compose and play");
+        omui::i18n::bind_tooltip(&send_button, "Ask the AI DJ to compose and play");
 
         prompt_row.append(&auto_label);
         prompt_row.append(&auto_evolve_switch);
@@ -558,6 +558,7 @@ impl Studio {
             tab_saved,
             sidebar_list,
             error_banner,
+            dj_feed_row,
             dj_status_label,
             dj_tools_box,
             next_change_btn,
@@ -1144,7 +1145,7 @@ impl Studio {
                     let empty = EmptyState::new(
                         Some(omui::icons::name::DOCUMENT),
                         &omui::tr("No saved patterns yet"),
-                        Some(&omui::tr("Press Ctrl+S to keep a pattern you love.")),
+                        Some(&omui::tr("Press Ctrl+S to save the current pattern.")),
                     );
                     self.sidebar_list.append(&empty.widget);
                 } else {
@@ -1321,37 +1322,46 @@ impl Studio {
         );
     }
 
+    fn set_dj_status(&self, text: &str) {
+        self.dj_status_label.set_label(text);
+        self.sync_dj_feed_visibility();
+    }
+
+    fn sync_dj_feed_visibility(&self) {
+        let has_content = !self.dj_status_label.label().is_empty()
+            || self.dj_spinner.is_visible()
+            || self.next_change_btn.is_visible()
+            || self.dj_tools_box.first_child().is_some();
+        self.dj_feed_row.set_visible(has_content);
+    }
+
     fn update_model_badge(&self) {
-        let (label, ok, idle_hint) = {
+        let offline_msg = omui::tr("Offline — prompts play matching presets.");
+        let (label, ok, idle_hint, clear_offline_hint) = {
             let st = self.state.borrow();
             let idle = !st.agent_running && st.external_sleep_control.is_none();
             match st.prefs.dj_backend {
                 DjBackend::Auto => {
                     if let Some(model) = st.model.as_ref() {
-                        (model.badge_label(), true, None)
+                        (model.badge_label(), true, None, idle)
                     } else if let Some(agent) = st.default_agent.as_ref() {
-                        (agent.badge_label(), true, None)
+                        (agent.badge_label(), true, None, idle)
                     } else {
-                        let hint = idle.then(|| {
-                            omui::tr(
-                                "No local model or default agent — prompts play matching presets. Run `omarchy models use` or `omarchy default agent`.",
-                            )
-                        });
-                        (omui::tr("Offline · presets"), false, hint)
+                        (omui::tr("Offline · presets"), false, idle.then(|| offline_msg.clone()), false)
                     }
                 }
                 DjBackend::Local => {
                     if let Some(model) = st.model.as_ref() {
-                        (model.badge_label(), true, None)
+                        (model.badge_label(), true, None, idle)
                     } else {
-                        (omui::tr("Local AI offline"), false, None)
+                        (omui::tr("Local AI offline"), false, None, false)
                     }
                 }
                 DjBackend::Cloud => {
                     if let Some(agent) = st.default_agent.as_ref() {
-                        (agent.badge_label(), true, None)
+                        (agent.badge_label(), true, None, idle)
                     } else {
-                        (omui::tr("No cloud agent"), false, None)
+                        (omui::tr("No cloud agent"), false, None, false)
                     }
                 }
             }
@@ -1360,7 +1370,9 @@ impl Studio {
         omui::set_class(&self.model_button, "ok", ok);
         omui::set_class(&self.model_button, "missing", !ok);
         if let Some(hint) = idle_hint {
-            self.dj_status_label.set_label(&hint);
+            self.set_dj_status(&hint);
+        } else if clear_offline_hint && self.dj_status_label.label().as_str() == offline_msg {
+            self.set_dj_status("");
         }
     }
 
@@ -1405,8 +1417,7 @@ impl Studio {
                 if prev_active != playback.is_active() {
                     self.refresh_sidebar();
                 }
-                let bpm = extract_bpm(&active_code).or_else(|| extract_bpm(&self.editor.text()));
-                self.visualizer.set_state(playback.clone(), bpm, cycle);
+                self.visualizer.set_state(playback.clone(), cycle);
                 if !playback.is_active() {
                     self.editor.clear_playback_highlights();
                 }
@@ -1523,6 +1534,7 @@ impl Studio {
             ctrl.abort();
         }
         self.next_change_btn.set_visible(false);
+        self.sync_dj_feed_visibility();
         self.engine.stop();
         self.refresh_transport_buttons();
     }
@@ -1653,7 +1665,7 @@ impl Studio {
         {
             ctrl.wake(WakeReason::UserNext);
             self.next_change_btn.set_visible(false);
-            self.dj_status_label.set_label(&omui::tr("Transitioning to next variation…"));
+            self.set_dj_status(&omui::tr("Transitioning to next variation…"));
             return true;
         }
         if let Some(ext) = ext_ctrl
@@ -1661,7 +1673,7 @@ impl Studio {
         {
             ext.wake(WakeReason::UserNext);
             self.next_change_btn.set_visible(false);
-            self.dj_status_label.set_label(&omui::tr("Signalled external DJ for next transition…"));
+            self.set_dj_status(&omui::tr("Transitioning to next variation…"));
             return true;
         }
         false
@@ -1677,7 +1689,7 @@ impl Studio {
         };
         if running && !from_enter && (text.is_empty() || !local_sleeping) {
             self.cancel_agent();
-            self.dj_status_label.set_label(&omui::tr("Cancelled."));
+            self.set_dj_status(&omui::tr("Cancelled."));
             return;
         }
         if text.is_empty() {
@@ -1703,6 +1715,7 @@ impl Studio {
         self.dj_spinner.set_visible(false);
         self.dj_spinner.stop();
         self.send_button.set_label(&omui::tr("Compose"));
+        self.sync_dj_feed_visibility();
     }
 
     fn play_offline_fallback(self: &Rc<Self>, prompt: &str, prefer_different: bool) {
@@ -1721,16 +1734,13 @@ impl Studio {
             TransitionKind::Handoff
         };
         self.load_and_play_pattern(&matched.title, &matched.code, style);
-        self.dj_status_label.set_label(&omui::trf(
-            "No local model — playing preset \"{}\" ({} BPM). Run `omarchy models use` or `algorave skill install`.",
-            &[&matched.title, &matched.bpm],
-        ));
+        self.set_dj_status(&omui::trf("Offline — playing preset \"{}\" ({} BPM).", &[&matched.title, &matched.bpm]));
     }
 
     fn submit_prompt(self: &Rc<Self>, prompt: &str, quiet_auto: bool) {
         if !quiet_auto && is_stop_command(prompt) {
             self.stop_playback();
-            self.dj_status_label.set_label(&omui::tr("Stopped."));
+            self.set_dj_status(&omui::tr("Stopped."));
             return;
         }
 
@@ -1751,7 +1761,7 @@ impl Studio {
             self.next_change_btn.set_visible(false);
             self.dj_spinner.set_visible(true);
             self.dj_spinner.start();
-            self.dj_status_label.set_label(&omui::tr("Steering live DJ…"));
+            self.set_dj_status(&omui::tr("Steering live DJ…"));
             return;
         }
         if let Some(ext) = ext_ctrl
@@ -1759,7 +1769,7 @@ impl Studio {
         {
             ext.steer(prompt);
             self.next_change_btn.set_visible(false);
-            self.dj_status_label.set_label(&omui::tr("Sent live steer to external DJ…"));
+            self.set_dj_status(&omui::tr("Steering live DJ…"));
             return;
         }
         if known_offline {
@@ -1788,7 +1798,7 @@ impl Studio {
         self.dj_spinner.set_visible(true);
         self.dj_spinner.start();
         self.send_button.set_label(&omui::tr("Cancel"));
-        self.dj_status_label.set_label(&if quiet_auto {
+        self.set_dj_status(&if quiet_auto {
             omui::tr("Auto-evolving next sections…")
         } else {
             omui::tr("Composing with AI DJ…")
@@ -1837,12 +1847,12 @@ impl Studio {
                             AgentEvent::Status(msg) => {
                                 s.cancel_sse_status_timer();
                                 status_coalescer.borrow_mut().clear_dirty();
-                                s.dj_status_label.set_label(&msg);
+                                s.set_dj_status(&msg);
                             }
                             AgentEvent::ThinkingDelta(delta) => {
                                 if status_coalescer.borrow().is_empty() && !shown_thinking && !delta.trim().is_empty() {
                                     shown_thinking = true;
-                                    s.dj_status_label.set_label(&omui::tr("Thinking…"));
+                                    s.set_dj_status(&omui::tr("Thinking…"));
                                 }
                             }
                             AgentEvent::TextDelta(delta) => {
@@ -1852,7 +1862,7 @@ impl Studio {
                                     CoalesceAction::Noop => {}
                                     CoalesceAction::FlushNow(text) => {
                                         s.cancel_sse_status_timer();
-                                        s.dj_status_label.set_label(&text);
+                                        s.set_dj_status(&text);
                                     }
                                     CoalesceAction::Schedule(delay) => {
                                         if s.sse_status_timer.borrow().is_none() {
@@ -1867,7 +1877,7 @@ impl Studio {
                                                 if let Some(text) =
                                                     coalescer_timer.borrow_mut().take_dirty(Instant::now())
                                                 {
-                                                    s.dj_status_label.set_label(&text);
+                                                    s.set_dj_status(&text);
                                                 }
                                             });
                                             *s.sse_status_timer.borrow_mut() = Some(id);
@@ -1888,6 +1898,7 @@ impl Studio {
                                     .css_classes(["tool-pill", "monospace"])
                                     .build();
                                 s.dj_tools_box.append(&pill);
+                                s.sync_dj_feed_visibility();
                             }
                             AgentEvent::ToolEnd { ok, summary } => {
                                 if let Some(last) = s.dj_tools_box.last_child() {
@@ -1905,12 +1916,7 @@ impl Studio {
                                 s.dj_spinner.stop();
                                 s.dj_spinner.set_visible(false);
                                 s.next_change_btn.set_visible(true);
-                                s.dj_status_label.set_label(&format_sleep_status(
-                                    "Live DJ",
-                                    remaining_secs,
-                                    bars,
-                                    &note,
-                                ));
+                                s.set_dj_status(&format_sleep_status("Live DJ", remaining_secs, bars, &note));
                             }
                             AgentEvent::SleepDone => {
                                 s.cancel_sse_status_timer();
@@ -1919,7 +1925,7 @@ impl Studio {
                                 s.next_change_btn.set_visible(false);
                                 s.dj_spinner.set_visible(true);
                                 s.dj_spinner.start();
-                                s.dj_status_label.set_label(&omui::tr("Planning next transition…"));
+                                s.set_dj_status(&omui::tr("Planning next transition…"));
                             }
                             AgentEvent::HistoryUpdate(history) => {
                                 s.state.borrow_mut().agent_history = history;
@@ -1945,6 +1951,7 @@ impl Studio {
                                 if !quiet_auto {
                                     s.play_offline_fallback(&prompt_for_fallback, false);
                                 }
+                                s.sync_dj_feed_visibility();
                                 return false;
                             }
                             AgentEvent::Done { reply, model, history } => {
@@ -1964,7 +1971,7 @@ impl Studio {
                                 } else {
                                     reply.replace('\n', " ")
                                 };
-                                s.dj_status_label.set_label(&text);
+                                s.set_dj_status(&text);
                                 s.refresh_model_async();
                                 return false;
                             }
@@ -1979,7 +1986,7 @@ impl Studio {
                                 s.dj_spinner.set_visible(false);
                                 s.dj_spinner.stop();
                                 s.send_button.set_label(&omui::tr("Compose"));
-                                s.dj_status_label.set_label(&omui::tr("Cancelled."));
+                                s.set_dj_status(&omui::tr("Cancelled."));
                                 return false;
                             }
                             AgentEvent::Error(err) => {
@@ -1993,7 +2000,7 @@ impl Studio {
                                 s.dj_spinner.set_visible(false);
                                 s.dj_spinner.stop();
                                 s.send_button.set_label(&omui::tr("Compose"));
-                                s.dj_status_label.set_label(&err);
+                                s.set_dj_status(&err);
                                 if !quiet_auto {
                                     s.error_banner.set_title(&err);
                                     s.error_banner.set_revealed(true);
@@ -2162,11 +2169,11 @@ impl Studio {
             let st = self.state.borrow();
             let local_line = match st.model.as_ref() {
                 Some(m) => omui::trf("Local: {} ({} tokens)", &[&m.display_name, &m.context]),
-                None => omui::tr("Local: not running (`omarchy models use`)"),
+                None => omui::tr("Local: not running (omarchy models use)"),
             };
             let cloud_line = match st.default_agent.as_ref() {
-                Some(a) => omui::trf("Cloud: {} (`omarchy default agent`)", &[&a.display_name()]),
-                None => omui::tr("Cloud: not configured (`omarchy default agent`)"),
+                Some(a) => omui::trf("Cloud: {}", &[&a.display_name()]),
+                None => omui::tr("Cloud: not configured (omarchy default agent)"),
             };
             (st.prefs.dj_backend, local_line, cloud_line)
         };
@@ -2343,6 +2350,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                     old.abort();
                 }
                 studio.next_change_btn.set_visible(true);
+                studio.sync_dj_feed_visibility();
                 let _ = tx.send(Ok(()));
             });
 
@@ -2360,7 +2368,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
                             .is_some_and(|cur| Arc::ptr_eq(cur, &expected))
                     {
                         s.next_change_btn.set_visible(true);
-                        s.dj_status_label.set_label(&status_text);
+                        s.set_dj_status(&status_text);
                     }
                 });
             });
@@ -2368,6 +2376,7 @@ fn handle_control_request(studio_key: usize, req: Value) -> Result<Value, String
             let post_state = with_studio_on_main(studio_key, |studio, tx| {
                 studio.state.borrow_mut().external_sleep_control = None;
                 studio.next_change_btn.set_visible(false);
+                studio.sync_dj_feed_visibility();
                 let _ = tx.send(Ok(studio.state_json_for_agent(true)));
             })
             .unwrap_or(pre_state);

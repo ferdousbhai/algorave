@@ -32,6 +32,8 @@ unsafe extern "C" {
 // Stable ABI constants from <curl/curl.h>.
 const GLOBAL_DEFAULT: c_long = 3;
 const OPT_NOPROGRESS: c_int = 43;
+const OPT_SSL_VERIFYPEER: c_int = 64;
+const OPT_SSL_VERIFYHOST: c_int = 81;
 const OPT_HTTP_VERSION: c_int = 84;
 const OPT_NOSIGNAL: c_int = 99;
 const OPT_CONNECT_ONLY: c_int = 141;
@@ -166,6 +168,8 @@ pub(crate) fn connect(
     unsafe {
         curl_easy_setopt(easy, OPT_ERRORBUFFER, stream.said.as_mut_ptr());
         curl_easy_setopt(easy, OPT_URL, url.as_ptr());
+        curl_easy_setopt(easy, OPT_SSL_VERIFYPEER, 1 as c_long);
+        curl_easy_setopt(easy, OPT_SSL_VERIFYHOST, 2 as c_long);
         curl_easy_setopt(easy, OPT_CONNECT_ONLY, 1 as c_long);
         curl_easy_setopt(easy, OPT_HTTP_VERSION, HTTP_VERSION_1_1);
         curl_easy_setopt(easy, OPT_NOSIGNAL, 1 as c_long);

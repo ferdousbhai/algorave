@@ -37,9 +37,11 @@ public enum ControlSocketPath {
             return raw
         }
         if let rt = runtimeDir, rt.hasPrefix("/") {
-            return normalizeBase(rt) + "/algorave/control.sock"
+            let base = normalizeBase(rt)
+            return (base == "/" ? "" : base) + "/algorave/control.sock"
         }
-        return normalizeBase(tempDir) + "/algorave-\(uid)/control.sock"
+        let base = normalizeBase(tempDir)
+        return (base == "/" ? "" : base) + "/algorave-\(uid)/control.sock"
     }
 
     public static func normalizeBase(_ path: String) -> String {
@@ -300,7 +302,11 @@ public final class ControlSocketServer: @unchecked Sendable {
             _ = Darwin.chmod(parent, 0o700)
         }
 
-        if FileManager.default.fileExists(atPath: path) {
+        var existing = stat()
+        if Darwin.lstat(path, &existing) == 0 {
+            guard (existing.st_mode & mode_t(S_IFMT)) == mode_t(S_IFSOCK) else {
+                throw ControlError("refusing to replace non-socket path \(path)")
+            }
             if ControlSocketClient.isRunning(socketPath: path) {
                 throw ControlError("another Algorave studio is already listening on \(path)")
             }
@@ -324,7 +330,12 @@ public final class ControlSocketServer: @unchecked Sendable {
             Darwin.close(fd)
             throw ControlError("bind(\(path)) failed: errno \(err)")
         }
-        _ = Darwin.chmod(path, 0o600)
+        guard Darwin.chmod(path, 0o600) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            _ = Darwin.unlink(path)
+            throw ControlError("chmod(\(path)) failed: errno \(err)")
+        }
 
         guard Darwin.listen(fd, 16) == 0 else {
             let err = errno

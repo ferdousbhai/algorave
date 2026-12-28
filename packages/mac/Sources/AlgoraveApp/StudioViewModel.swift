@@ -43,7 +43,7 @@ final class StudioViewModel: ObservableObject {
     @Published var currentVibe: String = ""
     @Published var activeHighlightRanges: [(Int, Int)] = []
 
-    @Published var djStatus: String = "Pick a vibe, play a preset, or describe the set you want."
+    @Published var djStatus: String = ""
     @Published var djRunning: Bool = false
     @Published var djTools: [ToolPill] = []
     @Published var showNextNowButton: Bool = false
@@ -162,14 +162,14 @@ final class StudioViewModel: ObservableObject {
             let ctx = localModelContext.map { " (\($0) tokens)" } ?? ""
             return "Local: \(m)\(ctx)"
         }
-        return "Local: not running (start `litert-lm serve --host 127.0.0.1 --port 9379` or llama-server)"
+        return "Local: not running (start litert-lm serve on 127.0.0.1:9379 or llama-server)"
     }
 
     var cloudAgentStatusLine: String {
         if let a = cloudAgentName {
             return "Agent CLI: \(a)"
         }
-        return "Agent CLI: none found in PATH (install `agy`, `claude`, or `codex`)"
+        return "Agent CLI: none found in PATH (install agy, claude, or codex)"
     }
 
     var playButtonTitle: String {
@@ -239,8 +239,7 @@ final class StudioViewModel: ObservableObject {
         case .state(let nextPlayback, let nextActiveCode, let err, let cycle):
             playback = nextPlayback
             activeCode = nextActiveCode
-            let bpm = StrudelCodeParser.extractBPM(nextActiveCode) ?? StrudelCodeParser.extractBPM(editorCode)
-            visualizer.setState(nextPlayback, bpm: bpm, cycle: cycle)
+            visualizer.setState(nextPlayback, cycle: cycle)
             if !nextPlayback.isActive {
                 activeHighlightRanges = []
             }
@@ -498,8 +497,12 @@ final class StudioViewModel: ObservableObject {
                     self.localModelName = localName
                     self.localModelContext = localCtx
                     self.cloudAgentName = agentName
-                    if !self.djRunning && self.activeSleepCoordinator == nil && !self.modelBadgeHealthy {
-                        self.djStatus = "No local model or coding agent — prompts play matching presets."
+                    if !self.djRunning && self.activeSleepCoordinator == nil {
+                        if !self.modelBadgeHealthy {
+                            self.djStatus = "Offline — prompts play matching presets."
+                        } else if self.djStatus == "Offline — prompts play matching presets." {
+                            self.djStatus = ""
+                        }
                     }
                 }
             } catch {
@@ -779,7 +782,7 @@ final class StudioViewModel: ObservableObject {
             style = .handoff
         }
         loadAndPlayPattern(title: matched.title, code: matched.code, style: style)
-        djStatus = "No local model or coding agent — playing preset \"\(matched.title)\" (\(matched.bpm) BPM)."
+        djStatus = "Offline — playing preset \"\(matched.title)\" (\(matched.bpm) BPM)."
     }
 
     private func startAutoEvolveTimer() {

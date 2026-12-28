@@ -463,7 +463,7 @@ function interpret(
       );
     default:
       throw new UnsafePatternError(
-        `${node.type} is not part of Purple's Strudel expression language.`,
+        `${node.type} is not part of Algorave's Strudel expression language.`,
         node,
       );
   }

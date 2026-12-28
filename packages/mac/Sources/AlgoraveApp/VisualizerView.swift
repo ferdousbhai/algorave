@@ -52,7 +52,6 @@ private struct LuminousPalette {
 @MainActor
 final class VisualizerModel: ObservableObject {
     @Published private(set) var playback: PlaybackState = .stopped
-    @Published private(set) var bpm: Int?
     @Published private(set) var cycle: Double = 0.0
     @Published private(set) var display: [Double] = Array(repeating: 0.0, count: 48)
     @Published private(set) var peaks: [Double] = Array(repeating: 0.0, count: 48)
@@ -61,9 +60,8 @@ final class VisualizerModel: ObservableObject {
     @Published private(set) var midEnergy: Double = 0.0
     @Published private(set) var highEnergy: Double = 0.0
 
-    func setState(_ playback: PlaybackState, bpm: Int?, cycle: Double) {
+    func setState(_ playback: PlaybackState, cycle: Double) {
         self.playback = playback
-        self.bpm = bpm
         self.cycle = cycle
         if !playback.isActive {
             display = Array(repeating: 0.0, count: 48)
@@ -152,10 +150,9 @@ struct VisualizerView: View {
 
     private var metaText: String {
         guard model.playback.isActive else {
-            return "Press Play or pick a vibe"
+            return ""
         }
-        let bpmVal = model.bpm ?? 120
-        return String(format: "%d BPM  ·  Cycle %.1f", bpmVal, model.cycle)
+        return String(format: "Cycle %.1f", model.cycle)
     }
 
     private func drawVisualizer(context: inout GraphicsContext, size: CGSize) {

@@ -56,3 +56,5 @@ bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
 - **Exact macOS socket parity**: Rust `src/control.rs::resolve_socket_path` and Swift `packages/mac/Sources/AlgoraveCore/ControlProtocol.swift::ControlSocketPath.resolve` must always resolve to the exact same path.
 - **Every preset and skill example must evaluate cleanly**: updating `data/presets.json` or `src/skills/genres.md` must keep `cd engine && pnpm test` green.
 - **Rebuild `engine/dist/` after changing `engine/src/`**: run `cd engine && pnpm run build` so both Linux `include_bytes!()` and macOS `Algorave.app/Contents/Resources/engine/` embed the latest bundle.
+- **Subtractive UI & clean copy**: keep GTK4, SwiftUI, CLI output, and docs free of redundant hints, repeated CTAs, or raw Markdown syntax in UI labels, and keep docs `slop-detector` clean.
+- **Ship to `main` and watch CI**: push finished work straight to `main`, watch every triggered GitHub Actions workflow until green (`gh run watch`), and report if a locally installed `algorave` binary lags `HEAD` without mutating running services or sessions.

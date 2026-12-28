@@ -302,6 +302,10 @@ describe("algorave expanded vocabulary & safety", () => {
     expect(() => evaluateSafeStrudelExpression('s("bd").striate(600)', safeScope)).toThrow("cumulative event multiplier");
     expect(() => evaluateSafeStrudelExpression('const x = s("bd"); x', safeScope)).toThrow();
     expect(() => evaluateSafeStrudelExpression('setcpm(120)', safeScope)).toThrow();
+    expect(() => evaluateSafeStrudelExpression('s("bd").constructor', safeScope)).toThrow("not allowed");
+    expect(() => evaluateSafeStrudelExpression('s("bd")["__proto__"]', safeScope)).toThrow("Only plain .method()");
+    expect(() => evaluateSafeStrudelExpression('globalThis', safeScope)).toThrow("not allowed");
+    expect(() => evaluateSafeStrudelExpression('({ a: 1 })', safeScope)).toThrow("Algorave's Strudel expression language");
   });
 
   it("suggests close sound names via edit distance", () => {

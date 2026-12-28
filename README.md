@@ -111,7 +111,7 @@ bin/check
 |---|---|
 | `Ctrl+Return` | Play or apply pattern |
 | `Ctrl+.` | Stop playback |
-| `Ctrl+E` | Evolve set with local AI now |
+| `Ctrl+E` | Evolve set with AI now |
 | `Ctrl+L` | Focus DJ prompt |
 | `Ctrl+B` | Toggle sidebar |
 | `Ctrl+S` | Save pattern to library |
