@@ -345,8 +345,9 @@ mod tests {
     #[test]
     fn control_server_sets_owner_only_permissions_and_refuses_non_socket() {
         let dir = TempDir::new().unwrap();
-        let sock_dir = dir.path().join("algorave");
-        let sock = sock_dir.join("control.sock");
+        // Keep socket path short to fit inside macOS's 104-byte sockaddr_un.sun_path limit.
+        let sock_dir = dir.path().join("d");
+        let sock = sock_dir.join("s");
         {
             let _srv = ControlServer::start(sock.clone(), Arc::new(|_| Ok(json!({ "ok": true })))).unwrap();
             let dir_mode = fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
@@ -355,7 +356,7 @@ mod tests {
             assert_eq!(sock_mode, 0o600);
         }
 
-        let regular = dir.path().join("not-a-socket.txt");
+        let regular = dir.path().join("f");
         fs::write(&regular, b"keep me").unwrap();
         let err = ControlServer::start(regular.clone(), Arc::new(|_| Ok(json!({})))).err().unwrap();
         assert!(err.contains("non-socket"), "unexpected error: {err}");
