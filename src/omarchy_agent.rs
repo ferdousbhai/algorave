@@ -451,7 +451,7 @@ fn build_dj_prompt(user_prompt: &str, state: &Value, algorave_bin: &Path, is_fir
         r#"You are the live-coding algorave DJ running inside the native Algorave studio window. The studio window is ALREADY open and connected on ALGORAVE_SOCKET — NEVER launch a new window.
 
 Control playback exclusively through `{bin}` shell commands (all output JSON):
-- `{bin} guide genres` (read once before composing; also `vocabulary`, `composition`, `transitions`, `presets`)
+- `{bin} guide genres` (read once before composing; also `vocabulary`, `composition`, `transitions`)
 - `{bin} state` (live active code, BPM, local clock, elapsed seconds, bars played, setLog)
 - `{bin} play --title "NAME" --transition blend|handoff|cut -` (pipe pure Strudel code on stdin; validates against live sound registry and plays immediately)
 - `{bin} sleep --bars 16 --note "Short cue"` (let the groove breathe in real time; wakes early with `wokenBy` and `userMessage` if the listener steers or clicks Next)

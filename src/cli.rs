@@ -7,7 +7,7 @@ use crate::agent::{AgentEvent, SessionControl, ToolExecutor, TransitionKind, run
 use crate::control::{DEFAULT_TIMEOUT, is_running, not_running_hint, play_timeout, send_request, socket_path};
 use crate::model::ModelLocator;
 use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, run_omarchy_agent_turn};
-use crate::presets::{catalog, extract_bpm, format_presets_for_agent, match_offline_preset};
+use crate::presets::{catalog, extract_bpm, match_offline_preset};
 use crate::private_file::atomic_write;
 use crate::skills::{SKILLS, find_skill, topic_list};
 use crate::store::{DjBackend, Store};
@@ -33,7 +33,7 @@ Commands:
   dj [--backend auto|local|cloud] [--once] [--stream-json] [PROMPT | -]
                                                           ask the AI DJ (local model -> coding agent -> presets) to compose & play
   stop                                                    silence playback
-  guide [genres|vocabulary|composition|transitions|presets]
+  guide [genres|vocabulary|composition|transitions]
                                                           print built-in Strudel & Algorave craft guides (works offline)
   presets [--q QUERY] [--limit N] [--with-code]           list curated vibes and verified presets as JSON (works offline)
   skill [install|uninstall]                               print the agent SKILL.md, or install/remove ~/.agents/skills/algorave
@@ -129,7 +129,7 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "Usage: algorave dj [--backend auto|local|cloud] [--once] [--stream-json] [--session-id ID] [--history-file PATH] [PROMPT | -]\nAsk the built-in AI DJ (local model -> coding agent -> offline presets) to compose and play in the running studio.\nExample: algorave dj --once \"132 BPM dark Berlin warehouse techno\"",
         ),
         "guide" => Some(
-            "Usage: algorave guide [genres|vocabulary|composition|transitions|presets]\nPrint built-in Strudel craft guides offline (no arguments lists all topics).\nExample: algorave guide genres",
+            "Usage: algorave guide [genres|vocabulary|composition|transitions]\nPrint built-in Strudel craft guides offline (no arguments lists all topics).\nExample: algorave guide genres",
         ),
         "presets" => Some(
             "Usage: algorave presets [--q QUERY] [--limit N] [--with-code]\nList curated vibes and verified presets as compact JSON offline (pass --with-code to include Strudel code).\nExample: algorave presets --q techno --limit 5",
@@ -289,41 +289,36 @@ fn run_open(args: &[String]) -> i32 {
     fail("open takes no arguments. Try: algorave open")
 }
 
-fn suggest_guide_topic(input: &str) -> &'static str {
+fn suggest_guide_command(input: &str) -> &'static str {
     let lo = input.trim().to_ascii_lowercase();
     if lo.starts_with("voc") || lo.contains("sound") || lo.contains("sample") || lo.contains("drum") {
-        "vocabulary"
+        "algorave guide vocabulary"
     } else if lo.starts_with("comp") || lo.contains("mix") {
-        "composition"
+        "algorave guide composition"
     } else if lo.starts_with("tran") || lo.contains("fade") || lo.contains("arc") {
-        "transitions"
+        "algorave guide transitions"
     } else if lo.starts_with("pre") || lo.contains("example") {
-        "presets"
+        "algorave presets --with-code"
     } else {
-        "genres"
+        "algorave guide genres"
     }
 }
 
 fn resolve_guide_args(args: &[String]) -> Result<String, String> {
     match args {
-        [] => Ok(format!(
-            "# Built-In Algorave Guides\n\n{}\n- `presets`: Full Strudel code of built-in verified presets.\n\nRun `algorave guide <topic>` to read one.\n",
-            topic_list()
-        )),
-        [topic] if topic.eq_ignore_ascii_case("presets") => Ok(format_presets_for_agent()),
+        [] => {
+            Ok(format!("# Built-In Algorave Guides\n\n{}\n\nRun `algorave guide <topic>` to read one.\n", topic_list()))
+        }
         [topic] => match find_skill(topic) {
             Some(skill) => Ok(skill.body.to_string()),
             None => {
-                let names: Vec<&str> = SKILLS.iter().map(|s| s.topic).chain(std::iter::once("presets")).collect();
-                let suggestion = suggest_guide_topic(topic);
-                Err(format!(
-                    "unknown guide {topic:?} (available: {}). Try: algorave guide {suggestion}",
-                    names.join(", ")
-                ))
+                let names: Vec<&str> = SKILLS.iter().map(|s| s.topic).collect();
+                let suggestion = suggest_guide_command(topic);
+                Err(format!("unknown guide {topic:?} (available: {}). Try: {suggestion}", names.join(", ")))
             }
         },
         _ => {
-            Err("usage: algorave guide [genres|vocabulary|composition|transitions|presets]. Try: algorave guide genres"
+            Err("usage: algorave guide [genres|vocabulary|composition|transitions]. Try: algorave guide genres"
                 .to_string())
         }
     }
@@ -351,12 +346,18 @@ fn build_presets_response(args: &[String]) -> Result<Value, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--q" | "--query" => {
+            "--q" => {
                 let Some(val) = args.get(i + 1) else {
                     return Err("--q requires a search term. Try: algorave presets --q techno".to_string());
                 };
                 query = Some(val.trim().to_ascii_lowercase());
                 i += 2;
+            }
+            "--query" => {
+                return Err(
+                    "unknown flag \"--query\". Valid flags: --q, --limit, --with-code. Try: algorave presets --q techno"
+                        .to_string(),
+                );
             }
             "--limit" => {
                 let Some(val) = args.get(i + 1) else {
@@ -374,9 +375,15 @@ fn build_presets_response(args: &[String]) -> Result<Value, String> {
                 }
                 i += 2;
             }
-            "--with-code" | "--full" => {
+            "--with-code" => {
                 with_code = true;
                 i += 1;
+            }
+            "--full" => {
+                return Err(
+                    "unknown flag \"--full\". Valid flags: --q, --limit, --with-code. Try: algorave presets --with-code"
+                        .to_string(),
+                );
             }
             other => {
                 return Err(format!(
@@ -454,7 +461,7 @@ fn build_presets_response(args: &[String]) -> Result<Value, String> {
             if with_code { "" } else { " or --with-code for Strudel code" }
         )
     } else if !with_code {
-        "Pass --with-code or run `algorave guide presets` for full Strudel code.".to_string()
+        "Pass --with-code for full Strudel code.".to_string()
     } else {
         format!("Showing {} of {} patterns.", patterns.len(), total_patterns)
     };
@@ -1673,6 +1680,11 @@ mod tests {
         assert!(bad_lim.contains("Try: algorave presets"));
         let bad_flag = build_presets_response(&args(&["--bogus"])).unwrap_err();
         assert!(bad_flag.contains("Try: algorave presets"));
+        let legacy_query = build_presets_response(&args(&["--query", "acid"])).unwrap_err();
+        assert!(legacy_query.contains("Try: algorave presets --q techno"));
+        let legacy_full = build_presets_response(&args(&["--full"])).unwrap_err();
+        assert!(legacy_full.contains("Try: algorave presets --with-code"));
+        assert!(!default_val["hint"].as_str().unwrap().contains("guide presets"));
     }
 
     #[test]
@@ -1699,6 +1711,12 @@ mod tests {
 
         let sleep_flag = parse_sleep_args(&args(&["--duration", "10"])).unwrap_err();
         assert!(sleep_flag.contains("Try: algorave sleep --bars 16"));
+
+        let guide_list = resolve_guide_args(&[]).unwrap();
+        assert!(!guide_list.contains("presets"));
+
+        let guide_presets = resolve_guide_args(&args(&["presets"])).unwrap_err();
+        assert!(guide_presets.contains("Try: algorave presets --with-code"));
 
         let guide_vocab = resolve_guide_args(&args(&["vocab"])).unwrap_err();
         assert!(guide_vocab.contains("Try: algorave guide vocabulary"));

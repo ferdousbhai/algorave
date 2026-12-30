@@ -14,7 +14,7 @@ Control the native Algorave Strudel studio (`@strudel/core` + `superdough`, GTK 
 | Check studio & model | `algorave status` |
 | Launch studio window | `algorave open` (macOS launches `Algorave.app`; on Linux background with `nohup algorave >/dev/null 2>&1 &`) |
 | Inspect live state | `algorave state` |
-| Strudel craft guides | `algorave guide [genres\|vocabulary\|composition\|transitions\|presets]` |
+| Strudel craft guides | `algorave guide [genres\|vocabulary\|composition\|transitions]` |
 | Verified presets (compact) | `algorave presets [--q QUERY] [--limit N] [--with-code]` |
 | Dry-run validate code | `algorave validate 'CODE'` (or `-` via stdin; plays no audio) |
 | Play / crossfade (audio) | `algorave play --title "NAME" [--transition blend\|handoff\|cut] [--cycles N] 'CODE'` (or `-`) |

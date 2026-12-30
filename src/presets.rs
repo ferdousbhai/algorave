@@ -75,14 +75,6 @@ pub fn catalog() -> &'static PresetCatalog {
     })
 }
 
-pub fn format_presets_for_agent() -> String {
-    let mut out = String::from("# Built-In Verified Preset Examples\n\n");
-    for p in &catalog().patterns {
-        out.push_str(&format!("## {} ({}, {} BPM)\n```js\n{}\n```\n\n", p.title, p.mood, p.bpm, p.code));
-    }
-    out
-}
-
 /// Extract estimated BPM from a Strudel expression's `.cpm(bpm/beats)` or `.cpm(n)` tail.
 pub fn extract_bpm(code: &str) -> Option<u16> {
     let idx = code.rfind(".cpm(")?;
