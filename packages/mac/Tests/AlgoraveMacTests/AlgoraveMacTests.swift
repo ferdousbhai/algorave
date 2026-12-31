@@ -247,8 +247,8 @@ final class AlgoraveMacTests: XCTestCase {
         let dir = try makeTempDir()
         let store = StudioStore(dataDir: dir)
         let saved = try store.savePattern(title: "Mac Acid", code: "s(\"bd*4\").cpm(136/4)")
-        XCTAssertEqual(store.loadLibrary().count, 1)
-        XCTAssertEqual(store.loadLibrary().first?.title, "Mac Acid")
+        XCTAssertEqual(try store.loadLibrary().count, 1)
+        XCTAssertEqual(try store.loadLibrary().first?.title, "Mac Acid")
 
         var prefs = store.loadPrefs()
         XCTAssertTrue(prefs.autoEvolve)
@@ -262,9 +262,24 @@ final class AlgoraveMacTests: XCTestCase {
 
         let removed = try store.deletePattern(id: saved.id)
         XCTAssertNotNil(removed)
-        XCTAssertTrue(store.loadLibrary().isEmpty)
+        XCTAssertTrue(try store.loadLibrary().isEmpty)
         try store.restorePattern(saved)
-        XCTAssertEqual(store.loadLibrary().count, 1)
+        XCTAssertEqual(try store.loadLibrary().count, 1)
+    }
+
+    func testDamagedLibraryThrowsAndIsNeverOverwritten() throws {
+        let dir = try makeTempDir()
+        let store = StudioStore(dataDir: dir)
+        let saved = try store.savePattern(title: "Kept", code: "s(\"bd*4\")")
+        let file = dir.appendingPathComponent("library.json")
+        let damaged = Data("[{\"id\":\"pat-1\"}]".utf8)
+        try damaged.write(to: file)
+
+        XCTAssertThrowsError(try store.loadLibrary())
+        XCTAssertThrowsError(try store.savePattern(title: "New", code: "s(\"hh*8\")"))
+        XCTAssertThrowsError(try store.deletePattern(id: saved.id))
+        XCTAssertThrowsError(try store.restorePattern(saved))
+        XCTAssertEqual(try Data(contentsOf: file), damaged)
     }
 
     func testSleepCoordinatorWakesOnSteerAndNext() {

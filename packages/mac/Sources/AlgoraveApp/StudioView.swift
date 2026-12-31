@@ -136,15 +136,19 @@ struct StudioView: View {
                             presetRow(preset)
                         }
                     case .saved:
-                        if viewModel.library.isEmpty {
+                        switch viewModel.library {
+                        case .failure(let error):
+                            ContentUnavailableView(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                                .padding(.top, 36)
+                        case .success(let saved) where saved.isEmpty:
                             ContentUnavailableView(
                                 "No saved patterns yet",
                                 systemImage: "doc.text",
                                 description: Text("Press ⌘S to save the current pattern.")
                             )
                             .padding(.top, 36)
-                        } else {
-                            ForEach(viewModel.library) { item in
+                        case .success(let saved):
+                            ForEach(saved) { item in
                                 savedRow(item)
                             }
                         }

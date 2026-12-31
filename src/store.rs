@@ -114,13 +114,18 @@ impl Store {
         self.data_dir.join("session.json")
     }
 
-    pub fn load_library(&self) -> Vec<SavedPattern> {
-        let Ok(raw) = fs::read_to_string(self.library_path()) else {
-            return Vec::new();
+    /// Only a missing file is an empty library. One that can't be read is an error, so no write replaces it.
+    pub fn load_library(&self) -> Result<Vec<SavedPattern>, String> {
+        let path = self.library_path();
+        let unreadable = |e: &dyn std::fmt::Display| format!("Can't read saved patterns in {}: {e}", path.display());
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(unreadable(&e)),
         };
-        let mut items: Vec<SavedPattern> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut items: Vec<SavedPattern> = serde_json::from_str(&raw).map_err(|e| unreadable(&e))?;
         items.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-        items
+        Ok(items)
     }
 
     pub fn save_pattern(&self, title: &str, code: &str) -> Result<SavedPattern, String> {
@@ -131,7 +136,7 @@ impl Store {
         let clean_title = title.trim();
         let final_title = if clean_title.is_empty() { "Untitled Pattern" } else { clean_title };
         let now = unix_millis();
-        let mut items = self.load_library();
+        let mut items = self.load_library()?;
 
         if let Some(existing) = items.iter_mut().find(|p| p.title.eq_ignore_ascii_case(final_title)) {
             existing.title = final_title.to_string();
@@ -155,7 +160,7 @@ impl Store {
     }
 
     pub fn delete_pattern(&self, id: &str) -> Result<Option<SavedPattern>, String> {
-        let mut items = self.load_library();
+        let mut items = self.load_library()?;
         let Some(pos) = items.iter().position(|p| p.id == id) else {
             return Ok(None);
         };
@@ -165,7 +170,7 @@ impl Store {
     }
 
     pub fn restore_pattern(&self, item: SavedPattern) -> Result<(), String> {
-        let mut items = self.load_library();
+        let mut items = self.load_library()?;
         items.retain(|p| p.id != item.id);
         items.push(item);
         items.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
@@ -306,22 +311,37 @@ mod tests {
     fn save_update_delete_and_restore_library_atomically() {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path().to_path_buf());
-        assert!(store.load_library().is_empty());
+        assert!(store.load_library().unwrap().is_empty());
 
         let saved = store.save_pattern("Warehouse Test", "s(\"bd*4\")").unwrap();
-        assert_eq!(store.load_library().len(), 1);
-        assert_eq!(store.load_library()[0].title, "Warehouse Test");
+        assert_eq!(store.load_library().unwrap().len(), 1);
+        assert_eq!(store.load_library().unwrap()[0].title, "Warehouse Test");
 
         let updated = store.save_pattern("warehouse test", "s(\"bd*4, hh*8\")").unwrap();
         assert_eq!(updated.id, saved.id);
-        assert_eq!(store.load_library().len(), 1);
-        assert!(store.load_library()[0].code.contains("hh*8"));
+        assert_eq!(store.load_library().unwrap().len(), 1);
+        assert!(store.load_library().unwrap()[0].code.contains("hh*8"));
 
         let removed = store.delete_pattern(&saved.id).unwrap().unwrap();
-        assert!(store.load_library().is_empty());
+        assert!(store.load_library().unwrap().is_empty());
 
         store.restore_pattern(removed).unwrap();
-        assert_eq!(store.load_library().len(), 1);
+        assert_eq!(store.load_library().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_library_is_an_error_and_is_never_overwritten() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let saved = store.save_pattern("Kept", "s(\"bd*4\")").unwrap();
+        let damaged = r#"[{"id":"pat-1","title":"Kept","code":"s(1)"}]"#;
+        fs::write(store.library_path(), damaged).unwrap();
+
+        assert!(store.load_library().is_err());
+        assert!(store.save_pattern("New", "s(\"hh*8\")").is_err());
+        assert!(store.delete_pattern(&saved.id).is_err());
+        assert!(store.restore_pattern(saved).is_err());
+        assert_eq!(fs::read_to_string(store.library_path()).unwrap(), damaged);
     }
 
     #[test]

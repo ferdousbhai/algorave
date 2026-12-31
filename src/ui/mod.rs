@@ -96,7 +96,7 @@ struct StudioState {
     default_agent: Option<DefaultOmarchyAgent>,
     default_agent_session_id: Option<String>,
     model_error: Option<String>,
-    library: Vec<SavedPattern>,
+    library: Result<Vec<SavedPattern>, String>,
     prefs: StudioPrefs,
     sidebar_tab: SidebarTab,
 }
@@ -1141,16 +1141,23 @@ impl Studio {
             }
             SidebarTab::Saved => {
                 let saved = self.state.borrow().library.clone();
-                if saved.is_empty() {
-                    let empty = EmptyState::new(
-                        Some(omui::icons::name::DOCUMENT),
-                        &omui::tr("No saved patterns yet"),
-                        Some(&omui::tr("Press Ctrl+S to save the current pattern.")),
-                    );
-                    self.sidebar_list.append(&empty.widget);
-                } else {
-                    for item in &saved {
-                        self.sidebar_list.append(&self.build_saved_row(item));
+                match saved {
+                    Err(err) => {
+                        let failed = EmptyState::new(Some(omui::icons::name::WARNING), &err, None);
+                        self.sidebar_list.append(&failed.widget);
+                    }
+                    Ok(saved) if saved.is_empty() => {
+                        let empty = EmptyState::new(
+                            Some(omui::icons::name::DOCUMENT),
+                            &omui::tr("No saved patterns yet"),
+                            Some(&omui::tr("Press Ctrl+S to save the current pattern.")),
+                        );
+                        self.sidebar_list.append(&empty.widget);
+                    }
+                    Ok(saved) => {
+                        for item in &saved {
+                            self.sidebar_list.append(&self.build_saved_row(item));
+                        }
                     }
                 }
             }
@@ -1565,7 +1572,9 @@ impl Studio {
                 let weak = Rc::downgrade(self);
                 let toast = Toast::new(&omui::trf("Deleted \"{}\"", &[&title])).action(&omui::tr("Undo"), move || {
                     if let Some(s) = weak.upgrade() {
-                        let _ = s.store.restore_pattern(removed.clone());
+                        if let Err(err) = s.store.restore_pattern(removed.clone()) {
+                            s.shell.toast(&err);
+                        }
                         s.state.borrow_mut().library = s.store.load_library();
                         s.refresh_sidebar();
                     }
@@ -2640,7 +2649,7 @@ mod tests {
             default_agent: None,
             default_agent_session_id: None,
             model_error: None,
-            library: Vec::new(),
+            library: Ok(Vec::new()),
             prefs: StudioPrefs::default(),
             sidebar_tab: SidebarTab::Vibes,
         };

@@ -590,11 +590,15 @@ public final class StudioStore: @unchecked Sendable {
     private var libraryURL: URL { dataDir.appendingPathComponent("library.json") }
     private var prefsURL: URL { dataDir.appendingPathComponent("session.json") }
 
-    public func loadLibrary() -> [SavedPattern] {
-        guard let data = try? Data(contentsOf: libraryURL),
-              var items = try? JSONDecoder().decode([SavedPattern].self, from: data)
-        else {
+    /// Only a missing file is an empty library. One that can't be read throws, so no write replaces it.
+    public func loadLibrary() throws -> [SavedPattern] {
+        var items: [SavedPattern]
+        do {
+            items = try JSONDecoder().decode([SavedPattern].self, from: Data(contentsOf: libraryURL))
+        } catch CocoaError.fileReadNoSuchFile {
             return []
+        } catch {
+            throw NSError(domain: "AlgoraveStore", code: 2, userInfo: [NSLocalizedDescriptionKey: "Can't read saved patterns in \(libraryURL.path): \(error.localizedDescription)"])
         }
         items.sort { $0.updatedAt > $1.updatedAt }
         return items
@@ -609,7 +613,7 @@ public final class StudioStore: @unchecked Sendable {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = cleanTitle.isEmpty ? "Untitled Pattern" : cleanTitle
         let now = UInt64(Date().timeIntervalSince1970 * 1000.0)
-        var items = loadLibrary()
+        var items = try loadLibrary()
 
         if let idx = items.firstIndex(where: { $0.title.caseInsensitiveCompare(finalTitle) == .orderedSame }) {
             items[idx].title = finalTitle
@@ -628,7 +632,7 @@ public final class StudioStore: @unchecked Sendable {
     }
 
     public func deletePattern(id: String) throws -> SavedPattern? {
-        var items = loadLibrary()
+        var items = try loadLibrary()
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return nil }
         let removed = items.remove(at: idx)
         try writeLibrary(items)
@@ -636,7 +640,7 @@ public final class StudioStore: @unchecked Sendable {
     }
 
     public func restorePattern(_ item: SavedPattern) throws {
-        var items = loadLibrary()
+        var items = try loadLibrary()
         items.removeAll { $0.id == item.id }
         items.append(item)
         items.sort { $0.updatedAt > $1.updatedAt }

@@ -52,7 +52,7 @@ final class StudioViewModel: ObservableObject {
     @Published var undoDeletedPattern: SavedPattern?
 
     @Published var prefs: StudioPrefs
-    @Published var library: [SavedPattern]
+    @Published var library: Result<[SavedPattern], Error>
     @Published var catalog: PresetCatalog
     @Published var guides: [SkillGuide]
 
@@ -102,7 +102,7 @@ final class StudioViewModel: ObservableObject {
 
         let loadedCatalog = resources.loadPresetCatalog()
         let loadedPrefs = store.loadPrefs()
-        let loadedLibrary = store.loadLibrary()
+        let loadedLibrary = Result { [store] in try store.loadLibrary() }
         let loadedGuides = SkillGuide.loadAll(from: resources.skillsDir)
 
         let starter = loadedCatalog.patterns.first
@@ -394,7 +394,7 @@ final class StudioViewModel: ObservableObject {
     func saveCurrentPattern() {
         do {
             let saved = try store.savePattern(title: titleText, code: editorCode)
-            library = store.loadLibrary()
+            library = Result { try store.loadLibrary() }
             showToast("Saved \"\(saved.title)\"")
         } catch {
             showToast(error.localizedDescription)
@@ -404,7 +404,7 @@ final class StudioViewModel: ObservableObject {
     func deleteSavedPattern(_ pattern: SavedPattern) {
         do {
             if let removed = try store.deletePattern(id: pattern.id) {
-                library = store.loadLibrary()
+                library = Result { try store.loadLibrary() }
                 undoDeletedPattern = removed
                 showToast("Deleted \"\(removed.title)\"")
             }
@@ -416,9 +416,13 @@ final class StudioViewModel: ObservableObject {
     func restoreDeletedPattern() {
         guard let item = undoDeletedPattern else { return }
         undoDeletedPattern = nil
-        try? store.restorePattern(item)
-        library = store.loadLibrary()
-        showToast("Restored \"\(item.title)\"")
+        do {
+            try store.restorePattern(item)
+            library = Result { try store.loadLibrary() }
+            showToast("Restored \"\(item.title)\"")
+        } catch {
+            showToast(error.localizedDescription)
+        }
     }
 
     func exportCurrentPattern() {
