@@ -172,6 +172,6 @@ jobs:
           TMP_HOME="$(mktemp -d)"
           HOME="$TMP_HOME" "$CLI" skill install
           grep -q "Warehouse Techno" "$TMP_HOME/.agents/skills/algorave/references/genres.md"
-          grep -q "Warehouse Techno" "$TMP_HOME/.agents/skills/algorave/references/presets.md"
+          grep -q "Warehouse 4AM" "$TMP_HOME/.agents/skills/algorave/references/presets.md"
           rm -rf "$TMP_HOME"
           ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$CLI" status | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["platform"] == "macos"'
