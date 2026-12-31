@@ -173,12 +173,25 @@ describe("presets.json", () => {
   });
 });
 
-describe("skills/genres.md blueprints", () => {
-  const md = readFileSync(path.join(ROOT, "src/skills/genres.md"), "utf8");
+describe("skills/algorave/references/genres.md blueprints", () => {
+  const md = readFileSync(path.join(ROOT, "skills/algorave/references/genres.md"), "utf8");
   const blocks = extractJsBlocks(md);
 
   it("contains all 10 genre blueprints", () => {
     expect(blocks.length).toBe(10);
+  });
+
+  it.each(blocks)("$label evaluates, passes sound audit, and crossfades", ({ label, code }) => {
+    assertValidAndAudited(label, code);
+  });
+});
+
+describe("skills/algorave/references/presets.md catalog", () => {
+  const md = readFileSync(path.join(ROOT, "skills/algorave/references/presets.md"), "utf8");
+  const blocks = extractJsBlocks(md);
+
+  it("contains all 13 verified presets", () => {
+    expect(blocks.length).toBe(13);
   });
 
   it.each(blocks)("$label evaluates, passes sound audit, and crossfades", ({ label, code }) => {

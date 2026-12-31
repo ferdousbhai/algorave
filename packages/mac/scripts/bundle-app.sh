@@ -174,7 +174,7 @@ fi
 engine_dir="$repo_root/engine/dist"
 manifests_dir="$repo_root/data/manifests"
 presets_src="$repo_root/data/presets.json"
-skills_dir="$repo_root/src/skills"
+skills_dir="$repo_root/skills/algorave/references"
 entitlements_src="$mac_root/Resources/AlgoraveApp.entitlements"
 license_src="$repo_root/LICENSE"
 notices_src="$repo_root/THIRD_PARTY_NOTICES.md"

@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct VibeSuggestion {
     pub id: String,
@@ -23,6 +24,7 @@ pub struct PresetPattern {
     pub code: String,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 pub struct PresetCatalog {
     pub vibes: Vec<VibeSuggestion>,

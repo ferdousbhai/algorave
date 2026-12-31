@@ -1,45 +1,21 @@
 //! Built-in Strudel & Algorave skills embedded at compile time.
-//! The UI skills dialog (F2) and `algorave guide <topic>` CLI expose the full docs,
+//! The UI skills dialog (F2) exposes the full docs from `skills/algorave/references/`,
 //! while `SYSTEM_PROMPT` inlines a compact KV-cached Strudel cheat sheet so the local
 //! DJ starts music on Round 1 with a single `play` tool.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct SkillDoc {
     pub topic: &'static str,
-    pub summary: &'static str,
     pub body: &'static str,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const SKILLS: &[SkillDoc] = &[
-    SkillDoc {
-        topic: "vocabulary",
-        summary: "Verified drum machines, bare drums, Dirt-Samples, synths, ZZFX, effects, signals, transforms, and engine rules.",
-        body: include_str!("skills/vocabulary.md"),
-    },
-    SkillDoc {
-        topic: "composition",
-        summary: "Four-layer mixing, headroom, sidechain ducking, filter envelopes, melodic contour, swing, and anti-slop rules.",
-        body: include_str!("skills/composition.md"),
-    },
-    SkillDoc {
-        topic: "genres",
-        summary: "Ten real-engine-verified algorave templates: Techno, Acid 303, House, Jungle, Garage, Dub, IDM, Lo-Fi, Arcade, Ambient.",
-        body: include_str!("skills/genres.md"),
-    },
-    SkillDoc {
-        topic: "transitions",
-        summary: "Live set arcs, 1-2 layer mutation rules, tempo-locked crossfades, and autonomous continuous evolution.",
-        body: include_str!("skills/transitions.md"),
-    },
+    SkillDoc { topic: "vocabulary", body: include_str!("../skills/algorave/references/vocabulary.md") },
+    SkillDoc { topic: "composition", body: include_str!("../skills/algorave/references/composition.md") },
+    SkillDoc { topic: "genres", body: include_str!("../skills/algorave/references/genres.md") },
+    SkillDoc { topic: "transitions", body: include_str!("../skills/algorave/references/transitions.md") },
 ];
-
-pub fn find_skill(topic: &str) -> Option<&'static SkillDoc> {
-    let key = topic.trim().to_ascii_lowercase();
-    SKILLS.iter().find(|s| s.topic == key)
-}
-
-pub fn topic_list() -> String {
-    SKILLS.iter().map(|s| format!("- `{}`: {}", s.topic, s.summary)).collect::<Vec<_>>().join("\n")
-}
 
 /// Self-contained, KV-cache friendly system prompt for the single-tool local DJ agent.
 /// Carries the verified Strudel sound palette, hard engine rules, musical craft principles,

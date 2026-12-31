@@ -1,15 +1,14 @@
 //! Command-line interface & agent skill installer for Algorave (matching Lastbook's CLI pattern).
 //!
-//! Commands run before GTK starts: JSON on stdout (Markdown for `guide` and `skill`), 1-line error
+//! Commands run before GTK starts: JSON on stdout (Markdown for `skill`), 1-line error
 //! on stderr, exit `0` on success and `1` on failure. Only `algorave` / `algorave open` launches the window.
 
 use crate::agent::{AgentEvent, SessionControl, ToolExecutor, TransitionKind, run_turn};
 use crate::control::{DEFAULT_TIMEOUT, is_running, not_running_hint, play_timeout, send_request, socket_path};
 use crate::model::ModelLocator;
 use crate::omarchy_agent::{DefaultOmarchyAgent, discover_default_omarchy_agent, run_omarchy_agent_turn};
-use crate::presets::{catalog, extract_bpm, match_offline_preset};
+use crate::presets::{extract_bpm, match_offline_preset};
 use crate::private_file::atomic_write;
-use crate::skills::{SKILLS, find_skill, topic_list};
 use crate::store::{DjBackend, Store};
 use serde_json::{Value, json};
 use std::fs;
@@ -33,9 +32,6 @@ Commands:
   dj [--backend auto|local|cloud] [--once] [--stream-json] [PROMPT | -]
                                                           ask the AI DJ (local model -> coding agent -> presets) to compose & play
   stop                                                    silence playback
-  guide [genres|vocabulary|composition|transitions]
-                                                          print built-in Strudel & Algorave craft guides (works offline)
-  presets [--q QUERY] [--limit N] [--with-code]           list curated vibes and verified presets as JSON (works offline)
   skill [install|uninstall]                               print the agent SKILL.md, or install/remove ~/.agents/skills/algorave
 
 Run `algorave <command> --help` for flags and examples.
@@ -43,8 +39,14 @@ With no command (or `open`), algorave opens its native studio window.
 Exit codes: 0 on success, 1 on any error (1-line error on stderr with `Try:` hint).";
 
 const SKILL_MD: &str = include_str!("../skills/algorave/SKILL.md");
+const SKILL_REFERENCES: &[(&str, &str)] = &[
+    ("genres.md", include_str!("../skills/algorave/references/genres.md")),
+    ("vocabulary.md", include_str!("../skills/algorave/references/vocabulary.md")),
+    ("composition.md", include_str!("../skills/algorave/references/composition.md")),
+    ("transitions.md", include_str!("../skills/algorave/references/transitions.md")),
+    ("presets.md", include_str!("../skills/algorave/references/presets.md")),
+];
 const SKILL_MARKER: &str = ".managed-by-algorave";
-const MAX_PRESETS_LIMIT: usize = 100;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Start {
@@ -87,8 +89,6 @@ pub fn run_command(args: &[String]) -> i32 {
         }
         "open" => run_open(rest),
         "skill" => run_skill(rest),
-        "guide" => run_guide(rest),
-        "presets" => run_presets(rest),
         "status" => run_status(rest),
         "state" => run_simple_rpc("state", rest),
         "stop" => run_simple_rpc("stop", rest),
@@ -128,14 +128,8 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "dj" => Some(
             "Usage: algorave dj [--backend auto|local|cloud] [--once] [--stream-json] [--session-id ID] [--history-file PATH] [PROMPT | -]\nAsk the built-in AI DJ (local model -> coding agent -> offline presets) to compose and play in the running studio.\nExample: algorave dj --once \"132 BPM dark Berlin warehouse techno\"",
         ),
-        "guide" => Some(
-            "Usage: algorave guide [genres|vocabulary|composition|transitions]\nPrint built-in Strudel craft guides offline (no arguments lists all topics).\nExample: algorave guide genres",
-        ),
-        "presets" => Some(
-            "Usage: algorave presets [--q QUERY] [--limit N] [--with-code]\nList curated vibes and verified presets as compact JSON offline (pass --with-code to include Strudel code).\nExample: algorave presets --q techno --limit 5",
-        ),
         "skill" => Some(
-            "Usage: algorave skill [install|uninstall]\nPrint the bundled SKILL.md, or install/remove ~/.agents/skills/algorave.",
+            "Usage: algorave skill [install|uninstall]\nPrint the bundled SKILL.md, or install/remove ~/.agents/skills/algorave (including references/).",
         ),
         _ => None,
     }
@@ -143,9 +137,9 @@ pub fn subcommand_help(cmd: &str) -> Option<&'static str> {
 
 pub fn unknown_command_message(cmd: &str) -> String {
     match cmd.to_ascii_lowercase().as_str() {
-        "list" | "vibes" | "patterns" | "songs" | "tracks" => {
-            format!("unknown command {cmd:?}. Try: algorave presets")
-        }
+        "presets" | "list" | "vibes" | "patterns" | "songs" | "tracks" => format!(
+            "unknown command {cmd:?}; verified presets live in the skill references. Try: algorave skill install  (then read ~/.agents/skills/algorave/references/presets.md)"
+        ),
         "show" | "info" | "now" | "current" | "get" => {
             format!("unknown command {cmd:?}. Try: algorave state")
         }
@@ -164,11 +158,13 @@ pub fn unknown_command_message(cmd: &str) -> String {
         "check" | "lint" | "test" | "dry-run" => {
             format!("unknown command {cmd:?}. Try: algorave validate 'stack(s(\"bd*4\")).cpm(128/4)'")
         }
-        "docs" | "doc" | "topics" | "genres" | "vocabulary" | "vocab" | "composition" | "transitions" => {
-            format!("unknown command {cmd:?}. Try: algorave guide genres")
+        "guide" | "docs" | "doc" | "topics" | "genres" | "vocabulary" | "vocab" | "composition" | "transitions" => {
+            format!(
+                "unknown command {cmd:?}; Strudel craft guides live in the skill references. Try: algorave skill install  (then read ~/.agents/skills/algorave/references/genres.md)"
+            )
         }
         _ => format!(
-            "unknown command {cmd:?}. Valid: open, status, state, play, sleep, validate, dj, stop, guide, presets, skill. Try: algorave --help"
+            "unknown command {cmd:?}. Valid: open, status, state, play, sleep, validate, dj, stop, skill. Try: algorave --help"
         ),
     }
 }
@@ -287,204 +283,6 @@ fn run_open(args: &[String]) -> i32 {
         return open_window();
     }
     fail("open takes no arguments. Try: algorave open")
-}
-
-fn suggest_guide_command(input: &str) -> &'static str {
-    let lo = input.trim().to_ascii_lowercase();
-    if lo.starts_with("voc") || lo.contains("sound") || lo.contains("sample") || lo.contains("drum") {
-        "algorave guide vocabulary"
-    } else if lo.starts_with("comp") || lo.contains("mix") {
-        "algorave guide composition"
-    } else if lo.starts_with("tran") || lo.contains("fade") || lo.contains("arc") {
-        "algorave guide transitions"
-    } else if lo.starts_with("pre") || lo.contains("example") {
-        "algorave presets --with-code"
-    } else {
-        "algorave guide genres"
-    }
-}
-
-fn resolve_guide_args(args: &[String]) -> Result<String, String> {
-    match args {
-        [] => {
-            Ok(format!("# Built-In Algorave Guides\n\n{}\n\nRun `algorave guide <topic>` to read one.\n", topic_list()))
-        }
-        [topic] => match find_skill(topic) {
-            Some(skill) => Ok(skill.body.to_string()),
-            None => {
-                let names: Vec<&str> = SKILLS.iter().map(|s| s.topic).collect();
-                let suggestion = suggest_guide_command(topic);
-                Err(format!("unknown guide {topic:?} (available: {}). Try: {suggestion}", names.join(", ")))
-            }
-        },
-        _ => {
-            Err("usage: algorave guide [genres|vocabulary|composition|transitions]. Try: algorave guide genres"
-                .to_string())
-        }
-    }
-}
-
-fn run_guide(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        println!("{}", subcommand_help("guide").unwrap());
-        return 0;
-    }
-    match resolve_guide_args(args) {
-        Ok(text) => {
-            print!("{text}");
-            0
-        }
-        Err(e) => fail(e),
-    }
-}
-
-fn build_presets_response(args: &[String]) -> Result<Value, String> {
-    let mut query: Option<String> = None;
-    let mut limit: Option<usize> = None;
-    let mut with_code = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--q" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err("--q requires a search term. Try: algorave presets --q techno".to_string());
-                };
-                query = Some(val.trim().to_ascii_lowercase());
-                i += 2;
-            }
-            "--query" => {
-                return Err(
-                    "unknown flag \"--query\". Valid flags: --q, --limit, --with-code. Try: algorave presets --q techno"
-                        .to_string(),
-                );
-            }
-            "--limit" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err(format!(
-                        "--limit requires a number (1..={MAX_PRESETS_LIMIT}). Try: algorave presets --limit 5"
-                    ));
-                };
-                match val.parse::<usize>() {
-                    Ok(n) if (1..=MAX_PRESETS_LIMIT).contains(&n) => limit = Some(n),
-                    _ => {
-                        return Err(format!(
-                            "invalid --limit {val:?} (expected 1..={MAX_PRESETS_LIMIT}). Try: algorave presets --limit 5"
-                        ));
-                    }
-                }
-                i += 2;
-            }
-            "--with-code" => {
-                with_code = true;
-                i += 1;
-            }
-            "--full" => {
-                return Err(
-                    "unknown flag \"--full\". Valid flags: --q, --limit, --with-code. Try: algorave presets --with-code"
-                        .to_string(),
-                );
-            }
-            other => {
-                return Err(format!(
-                    "unknown argument {other:?}. Valid flags: --q, --limit, --with-code. Try: algorave presets --limit 5"
-                ));
-            }
-        }
-    }
-
-    let c = catalog();
-    let matched_vibes: Vec<Value> = c
-        .vibes
-        .iter()
-        .filter(|v| {
-            query.as_ref().is_none_or(|q| {
-                q.is_empty()
-                    || v.id.to_ascii_lowercase().contains(q)
-                    || v.title.to_ascii_lowercase().contains(q)
-                    || v.subtitle.to_ascii_lowercase().contains(q)
-                    || v.tag.to_ascii_lowercase().contains(q)
-                    || v.prompt.to_ascii_lowercase().contains(q)
-            })
-        })
-        .map(|v| {
-            json!({
-                "id": v.id,
-                "title": v.title,
-                "subtitle": v.subtitle,
-                "bpm": v.bpm,
-                "tag": v.tag,
-            })
-        })
-        .collect();
-
-    let matched_patterns: Vec<Value> = c
-        .patterns
-        .iter()
-        .filter(|p| {
-            query.as_ref().is_none_or(|q| {
-                q.is_empty()
-                    || p.id.to_ascii_lowercase().contains(q)
-                    || p.title.to_ascii_lowercase().contains(q)
-                    || p.mood.to_ascii_lowercase().contains(q)
-                    || p.bpm.to_string().contains(q)
-            })
-        })
-        .map(|p| {
-            if with_code {
-                json!({ "id": p.id, "title": p.title, "mood": p.mood, "bpm": p.bpm, "code": p.code })
-            } else {
-                json!({ "id": p.id, "title": p.title, "mood": p.mood, "bpm": p.bpm })
-            }
-        })
-        .collect();
-
-    let total_vibes = matched_vibes.len();
-    let total_patterns = matched_patterns.len();
-    let vibes = match limit {
-        Some(n) => matched_vibes.into_iter().take(n).collect(),
-        None => matched_vibes,
-    };
-    let patterns = match limit {
-        Some(n) => matched_patterns.into_iter().take(n).collect(),
-        None => matched_patterns,
-    };
-    let truncated = vibes.len() < total_vibes || patterns.len() < total_patterns;
-    let hint = if patterns.is_empty() && vibes.is_empty() {
-        "No matches (0). Try: algorave presets".to_string()
-    } else if truncated {
-        format!(
-            "Showing {} of {} patterns. Pass --limit {} to see all{}.",
-            patterns.len(),
-            total_patterns,
-            total_patterns.max(total_vibes),
-            if with_code { "" } else { " or --with-code for Strudel code" }
-        )
-    } else if !with_code {
-        "Pass --with-code for full Strudel code.".to_string()
-    } else {
-        format!("Showing {} of {} patterns.", patterns.len(), total_patterns)
-    };
-
-    Ok(json!({
-        "vibes": vibes,
-        "patterns": patterns,
-        "shown": patterns.len(),
-        "total": total_patterns,
-        "truncated": truncated,
-        "hint": hint,
-    }))
-}
-
-fn run_presets(args: &[String]) -> i32 {
-    if has_help_flag(args) {
-        println!("{}", subcommand_help("presets").unwrap());
-        return 0;
-    }
-    match build_presets_response(args) {
-        Ok(v) => print_json(&v),
-        Err(e) => fail(e),
-    }
 }
 
 fn run_status(args: &[String]) -> i32 {
@@ -1377,6 +1175,28 @@ fn ensure_regular_or_missing(path: &Path) -> io::Result<()> {
     }
 }
 
+fn ensure_real_dir_or_create(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
+        Err(e) => Err(e),
+        Ok(m) if !m.is_dir() => Err(io::Error::other(format!("{} exists and is not a directory", path.display()))),
+        Ok(_) => Ok(()),
+    }
+}
+
+fn write_skill_references(shared: &Path) -> io::Result<()> {
+    let refs_dir = shared.join("references");
+    ensure_real_dir_or_create(&refs_dir)?;
+    for &(name, body) in SKILL_REFERENCES {
+        let target = refs_dir.join(name);
+        ensure_regular_or_missing(&target)?;
+        if fs::read(&target).ok().as_deref() != Some(body.as_bytes()) {
+            atomic_write(&target, body.as_bytes()).map_err(io::Error::other)?;
+        }
+    }
+    Ok(())
+}
+
 fn install_skill_in(home: &Path) -> io::Result<Value> {
     let shared = home.join(".agents/skills/algorave");
     match fs::symlink_metadata(&shared) {
@@ -1402,6 +1222,7 @@ fn install_skill_in(home: &Path) -> io::Result<Value> {
     ensure_regular_or_missing(&skill_path)?;
     ensure_regular_or_missing(&marker_path)?;
     atomic_write(&skill_path, SKILL_MD.as_bytes()).map_err(io::Error::other)?;
+    write_skill_references(&shared)?;
     atomic_write(&marker_path, b"").map_err(io::Error::other)?;
 
     let mut links = Vec::new();
@@ -1427,6 +1248,16 @@ fn uninstall_skill_in(home: &Path) -> io::Result<Value> {
                 fs::remove_file(&entry)?;
                 removed.push(entry);
             }
+        }
+        let refs_dir = shared.join("references");
+        if is_real_dir(&refs_dir) {
+            for &(name, _) in SKILL_REFERENCES {
+                let p = refs_dir.join(name);
+                if is_regular_file(&p) {
+                    fs::remove_file(p)?;
+                }
+            }
+            let _ = fs::remove_dir(&refs_dir);
         }
         if is_regular_file(&shared.join("SKILL.md")) {
             fs::remove_file(shared.join("SKILL.md"))?;
@@ -1476,12 +1307,11 @@ fn ensure_skill_in(home: &Path) {
     }
     let shared = home.join(".agents/skills/algorave");
     let skill = shared.join("SKILL.md");
-    if is_real_dir(&shared)
-        && is_regular_file(&shared.join(SKILL_MARKER))
-        && is_regular_file(&skill)
-        && fs::read(&skill).is_ok_and(|now| now != SKILL_MD.as_bytes())
-    {
-        let _ = atomic_write(&skill, SKILL_MD.as_bytes());
+    if is_real_dir(&shared) && is_regular_file(&shared.join(SKILL_MARKER)) && is_regular_file(&skill) {
+        if fs::read(&skill).is_ok_and(|now| now != SKILL_MD.as_bytes()) {
+            let _ = atomic_write(&skill, SKILL_MD.as_bytes());
+        }
+        let _ = write_skill_references(&shared);
     }
 }
 
@@ -1523,19 +1353,25 @@ mod tests {
 
     #[test]
     fn self_healing_unknown_commands_and_subcommand_help_work() {
-        assert!(unknown_command_message("list").contains("Try: algorave presets"));
+        assert!(unknown_command_message("presets").contains("references/presets.md"));
+        assert!(unknown_command_message("list").contains("references/presets.md"));
         assert!(unknown_command_message("show").contains("Try: algorave state"));
         assert!(unknown_command_message("pause").contains("Try: algorave stop"));
         assert!(unknown_command_message("wait").contains("Try: algorave sleep --bars 16"));
         assert!(unknown_command_message("check").contains("Try: algorave validate"));
-        assert!(unknown_command_message("genres").contains("Try: algorave guide genres"));
+        assert!(unknown_command_message("guide").contains("references/genres.md"));
+        assert!(unknown_command_message("genres").contains("references/genres.md"));
         assert!(unknown_command_message("bogus").contains("Try: algorave --help"));
+        assert!(!HELP.contains("\n  guide "));
+        assert!(!HELP.contains("\n  presets "));
 
-        for cmd in ["open", "status", "state", "stop", "validate", "play", "sleep", "dj", "guide", "presets", "skill"] {
+        for cmd in ["open", "status", "state", "stop", "validate", "play", "sleep", "dj", "skill"] {
             let h = subcommand_help(cmd).expect("subcommand help missing");
             assert!(h.contains("Usage:"), "{cmd} help should start with Usage");
             assert!(!h.contains('\x1b'), "{cmd} help must contain no ANSI");
         }
+        assert!(subcommand_help("guide").is_none());
+        assert!(subcommand_help("presets").is_none());
         assert!(unknown_command_message("compose").contains("Try: algorave dj"));
         assert_eq!(run_open(&args(&["--help"])), 0);
         assert_eq!(run_open(&args(&["extra"])), 1);
@@ -1649,46 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn presets_output_is_compact_by_default_and_supports_filter_limit_empty_state() {
-        let default_val = build_presets_response(&[]).unwrap();
-        let default_json = serde_json::to_string(&default_val).unwrap();
-        let full_val = build_presets_response(&args(&["--with-code"])).unwrap();
-        let full_json = serde_json::to_string(&full_val).unwrap();
-        assert!(default_val["patterns"].as_array().unwrap().len() >= 12);
-        assert!(default_val["patterns"][0].get("code").is_none());
-        assert!(full_val["patterns"][0].get("code").is_some());
-        assert!(default_json.len() * 2 < full_json.len(), "default presets should omit code blobs to stay compact");
-        assert!(!default_json.contains('\x1b'));
-
-        let limited = build_presets_response(&args(&["--limit", "3"])).unwrap();
-        assert_eq!(limited["patterns"].as_array().unwrap().len(), 3);
-        assert_eq!(limited["shown"], json!(3));
-        assert_eq!(limited["truncated"], json!(true));
-        assert!(limited["hint"].as_str().unwrap().contains("Showing 3 of"));
-
-        let filtered = build_presets_response(&args(&["--q", "acid", "--with-code"])).unwrap();
-        assert!(!filtered["patterns"].as_array().unwrap().is_empty());
-        assert!(filtered["patterns"][0]["code"].as_str().unwrap().contains(".cpm("));
-
-        let empty = build_presets_response(&args(&["--q", "zzznomatch999"])).unwrap();
-        assert_eq!(empty["patterns"].as_array().unwrap().len(), 0);
-        assert_eq!(empty["shown"], json!(0));
-        assert!(empty["hint"].as_str().unwrap().contains("No matches (0)"));
-        assert!(empty["hint"].as_str().unwrap().contains("Try: algorave presets"));
-
-        let bad_lim = build_presets_response(&args(&["--limit", "0"])).unwrap_err();
-        assert!(bad_lim.contains("Try: algorave presets"));
-        let bad_flag = build_presets_response(&args(&["--bogus"])).unwrap_err();
-        assert!(bad_flag.contains("Try: algorave presets"));
-        let legacy_query = build_presets_response(&args(&["--query", "acid"])).unwrap_err();
-        assert!(legacy_query.contains("Try: algorave presets --q techno"));
-        let legacy_full = build_presets_response(&args(&["--full"])).unwrap_err();
-        assert!(legacy_full.contains("Try: algorave presets --with-code"));
-        assert!(!default_val["hint"].as_str().unwrap().contains("guide presets"));
-    }
-
-    #[test]
-    fn play_sleep_and_guide_errors_are_self_healing_with_try_hints() {
+    fn play_and_sleep_errors_are_self_healing_with_try_hints() {
         let bpm_err = parse_play_args(&args(&["--bpm", "130"])).unwrap_err();
         assert!(bpm_err.contains(".cpm("));
         assert!(bpm_err.contains("Nothing was played"));
@@ -1711,36 +1508,29 @@ mod tests {
 
         let sleep_flag = parse_sleep_args(&args(&["--duration", "10"])).unwrap_err();
         assert!(sleep_flag.contains("Try: algorave sleep --bars 16"));
-
-        let guide_list = resolve_guide_args(&[]).unwrap();
-        assert!(!guide_list.contains("presets"));
-
-        let guide_presets = resolve_guide_args(&args(&["presets"])).unwrap_err();
-        assert!(guide_presets.contains("Try: algorave presets --with-code"));
-
-        let guide_vocab = resolve_guide_args(&args(&["vocab"])).unwrap_err();
-        assert!(guide_vocab.contains("Try: algorave guide vocabulary"));
-
-        let guide_trans = resolve_guide_args(&args(&["trans"])).unwrap_err();
-        assert!(guide_trans.contains("Try: algorave guide transitions"));
     }
 
     #[test]
-    fn bundled_skill_has_quick_reference_and_canonical_commands() {
+    fn bundled_skill_has_quick_reference_canonical_commands_and_references() {
         assert!(SKILL_MD.contains("## Quick Reference"));
         for cmd in [
             "algorave status",
             "algorave state",
-            "algorave guide",
-            "algorave presets",
             "algorave validate",
             "algorave play",
             "algorave sleep",
             "algorave dj",
             "algorave stop",
             "algorave open",
+            "algorave skill",
         ] {
             assert!(SKILL_MD.contains(cmd), "SKILL.md missing {cmd}");
+        }
+        assert!(!SKILL_MD.contains("algorave guide"));
+        assert!(!SKILL_MD.contains("algorave presets"));
+        for &(name, body) in SKILL_REFERENCES {
+            assert!(SKILL_MD.contains(name), "SKILL.md missing reference {name}");
+            assert!(!body.trim().is_empty(), "reference {name} must not be empty");
         }
     }
 
@@ -1753,22 +1543,28 @@ mod tests {
         ensure_skill_in(home);
         assert!(!home.join(".agents/skills/algorave/SKILL.md").exists());
 
-        // Explicit install writes SKILL.md, marker, and links.
+        // Explicit install writes SKILL.md, references/, marker, and links.
         let res = install_skill_in(home).unwrap();
         assert!(res["installed"].as_str().unwrap().ends_with("SKILL.md"));
         assert!(home.join(".agents/skills/algorave/SKILL.md").is_file());
+        for &(name, _) in SKILL_REFERENCES {
+            assert!(home.join(".agents/skills/algorave/references").join(name).is_file(), "missing {name}");
+        }
         assert!(home.join(".agents/skills/algorave/.managed-by-algorave").is_file());
         assert!(home.join(".codex/skills/algorave").symlink_metadata().is_ok());
         assert!(home.join(".claude/skills/algorave").symlink_metadata().is_ok());
 
-        // Stale content refreshes automatically via ensure_skill_in.
+        // Stale SKILL.md or missing reference refreshes automatically via ensure_skill_in.
         fs::write(home.join(".agents/skills/algorave/SKILL.md"), "old").unwrap();
+        fs::remove_file(home.join(".agents/skills/algorave/references/presets.md")).unwrap();
         ensure_skill_in(home);
         assert_eq!(fs::read_to_string(home.join(".agents/skills/algorave/SKILL.md")).unwrap(), SKILL_MD);
+        assert!(home.join(".agents/skills/algorave/references/presets.md").is_file());
 
-        // Uninstall removes everything and writes declined marker.
+        // Uninstall removes everything (including references/) and writes declined marker.
         let _ = uninstall_skill_in(home).unwrap();
         assert!(!home.join(".agents/skills/algorave/SKILL.md").exists());
+        assert!(!home.join(".agents/skills/algorave/references").exists());
         assert!(declined_path(home).exists());
 
         // Foreign skill without marker is refused rather than overwritten.

@@ -80,7 +80,7 @@ public struct EngineResourcePaths: Equatable, Sendable {
             skillsCandidates.append(res.appendingPathComponent("skills", isDirectory: true))
         }
         for root in repoRoots {
-            skillsCandidates.append(root.appendingPathComponent("src/skills", isDirectory: true))
+            skillsCandidates.append(root.appendingPathComponent("skills/algorave/references", isDirectory: true))
         }
 
         var helperCandidates: [URL] = []
@@ -111,7 +111,7 @@ public struct EngineResourcePaths: Equatable, Sendable {
             ?? currentDirectory.appendingPathComponent("data/presets.json")
         let skillsDir = firstExisting(skillsCandidates, checkFile: "genres.md")
             ?? skillsCandidates.first
-            ?? currentDirectory.appendingPathComponent("src/skills", isDirectory: true)
+            ?? currentDirectory.appendingPathComponent("skills/algorave/references", isDirectory: true)
         let helperBinary = helperCandidates.first { fm.isExecutableFile(atPath: $0.path) }
 
         return EngineResourcePaths(

@@ -121,7 +121,7 @@ struct SkillsSheetView: View {
                 ContentUnavailableView(
                     "Guides unavailable",
                     systemImage: "book.closed",
-                    description: Text("Run `algorave guide genres` from Terminal.")
+                    description: Text("Bundled Strudel skill guides were not found in app resources.")
                 )
             } else {
                 Picker("Topic", selection: $selectedID) {

@@ -66,7 +66,7 @@ echo "==> QA: offline.jsonl (Tier 3: no local model, no default agent -> offline
 ALGORAVE_SOCKET="$TMP_QA/offline.sock" ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" \
   "$OMUI_QA_SH" "$ROOT/target/debug/algorave" "$ROOT/dev/qa/offline.jsonl"
 
-echo "==> QA: external CLI + Unix control socket (status, guide, presets, play, sleep, state, stop)"
+echo "==> QA: external CLI + Unix control socket (status, skill, play, sleep, state, stop)"
 BIN="$ROOT/target/debug/algorave"
 CLI_HOME="$TMP_QA/cli-env"
 mkdir -p "$CLI_HOME"/{home,config,state,data,cache,runtime}
@@ -103,9 +103,10 @@ d = json.load(sys.stdin)
 assert d["running"] is True, d
 assert d["localModel"]["available"] is False, d
 '
-cli_env "$BIN" guide genres | grep -q "Warehouse Techno"
-cli_env "$BIN" presets | python3 -c 'import json, sys; d = json.load(sys.stdin); assert len(d["patterns"]) >= 12'
 cli_env "$BIN" skill | grep -q "algorave sleep"
+cli_env "$BIN" skill install >/dev/null
+grep -q "Warehouse Techno" "$CLI_HOME/home/.agents/skills/algorave/references/genres.md"
+grep -q "Acid 303 Basement" "$CLI_HOME/home/.agents/skills/algorave/references/presets.md"
 
 cli_env "$BIN" play --title "CLI Acid" --transition cut \
   'stack(s("bd*4").bank("RolandTR909").gain(.85), note("c2 eb2").s("sawtooth")).cpm(132/4)' | python3 -c '

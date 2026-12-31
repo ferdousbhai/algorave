@@ -451,14 +451,13 @@ fn build_dj_prompt(user_prompt: &str, state: &Value, algorave_bin: &Path, is_fir
         r#"You are the live-coding algorave DJ running inside the native Algorave studio window. The studio window is ALREADY open and connected on ALGORAVE_SOCKET — NEVER launch a new window.
 
 Control playback exclusively through `{bin}` shell commands (all output JSON):
-- `{bin} guide genres` (read once before composing; also `vocabulary`, `composition`, `transitions`)
 - `{bin} state` (live active code, BPM, local clock, elapsed seconds, bars played, setLog)
 - `{bin} play --title "NAME" --transition blend|handoff|cut -` (pipe pure Strudel code on stdin; validates against live sound registry and plays immediately)
 - `{bin} sleep --bars 16 --note "Short cue"` (let the groove breathe in real time; wakes early with `wokenBy` and `userMessage` if the listener steers or clicks Next)
 - `{bin} stop` (silence playback)
 
 Rules:
-1. Pure single Strudel expression only: no `const`/`let`/`var`, no semicolons, no `setcpm()`, no `$:`, end outer `stack(...)` with `.cpm(bpm/4)` (or `/3`).
+1. Pure single Strudel expression only: no `const`/`let`/`var`, no semicolons, no `setcpm()`, no `$:`, end outer `stack(...)` with `.cpm(bpm/4)` (or `/3`). If `~/.agents/skills/algorave/references/genres.md` exists, read it once for tested blueprints; otherwise stick strictly to verified synths (`sine`, `triangle`, `sawtooth`, `square`, `supersaw`, `z_square`, `z_triangle`, `z_sawtooth`, `piano`), banks (`RolandTR909`, `RolandTR808`, `RolandTR707`, `RolandTR727`, `LinnDrum`, `EmuSP12`), and Dirt-Samples (`breaks165`, `jungbass`, `bass1`, `bass3`, `jvbass`, `pluck`, `pad`, `gtr`, `sax`, `metal`, `perc`, `crackle`).
 2. Start music fast: call `{bin} play` with an opening groove first.
 3. If `autoEvolve` is true, act as a live time-aware DJ: call `{bin} sleep --bars 16` (or `24`) so the groove breathes, then inspect its JSON output (`wokenBy`, `userMessage`, `state.clock`, `manualEditSinceLastTool`), smoothly evolve 1-2 layers with `{bin} play --transition blend -`, and repeat until `wokenBy` is `"stopped"` or `autoEvolve` is `false`.
 4. Share at most 3 orbits (`orbit(1)` drums, `orbit(2)` bass, `orbit(3)` shared wet synths/FX) and keep `roomsize <= 4` so the mix stays clean and audio CPU stays low.
@@ -765,7 +764,7 @@ fn format_cli_tool_label(name: &str, input: Option<&Value>) -> String {
 }
 
 fn summarize_algorave_cmd(cmd: &str) -> String {
-    for sub in ["guide", "state", "play", "sleep", "validate", "stop"] {
+    for sub in ["state", "play", "sleep", "validate", "stop"] {
         if cmd.contains(&format!("algorave {sub}")) || cmd.contains(&format!("algorave\" {sub}")) {
             return format!("algorave {sub}");
         }
