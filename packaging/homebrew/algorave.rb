@@ -3,7 +3,7 @@
 # Release maintainer: set `version` to the GitHub release tag (without leading `v`)
 # and `sha256` to the `algorave-macos-arm64.tar.gz` digest from that release's SHA256SUMS.
 cask "algorave" do
-  version "0.3.2"
+  version "0.3.3"
   sha256 "__SHA256_MACOS_ARM64__"
 
   url "https://github.com/ferdousbhai/algorave/releases/download/v#{version}/algorave-macos-arm64.tar.gz",
