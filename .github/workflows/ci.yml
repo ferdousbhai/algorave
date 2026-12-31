@@ -169,6 +169,9 @@ jobs:
           done
           CLI="dist/macos/Algorave.app/Contents/Helpers/algorave"
           "$CLI" --version
-          "$CLI" presets | python3 -c 'import json, sys; d = json.load(sys.stdin); assert len(d["patterns"]) >= 12'
-          "$CLI" guide genres | grep -q "Warehouse Techno"
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" "$CLI" skill install
+          grep -q "Warehouse Techno" "$TMP_HOME/.agents/skills/algorave/references/genres.md"
+          grep -q "Warehouse Techno" "$TMP_HOME/.agents/skills/algorave/references/presets.md"
+          rm -rf "$TMP_HOME"
           ALGORAVE_LLM_URL="none" ALGORAVE_DEFAULT_AGENT="none" "$CLI" status | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["platform"] == "macos"'
