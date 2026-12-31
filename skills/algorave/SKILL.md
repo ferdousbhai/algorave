@@ -23,11 +23,11 @@ Control the native Algorave Strudel studio (`@strudel/core` + `superdough`, GTK 
 
 ## Bundled References (`references/`)
 
-- `references/genres.md` — 10 real-engine-verified algorave templates (Techno, Acid 303, House, Jungle, Garage, Dub, IDM, Lo-Fi, Arcade, Ambient).
-- `references/vocabulary.md` — verified drum machines, bare drums, Dirt-Samples, synths, ZZFX, effects, signals, transforms, and AST/event budgets.
-- `references/composition.md` — 4-layer frequency architecture, sidechain ducking, filter envelopes, melodic contour, swing, and anti-slop craft.
-- `references/transitions.md` — live set arcs, tempo-locked crossfades, 1–2 layer mutation rules, and real-time steering.
-- `references/presets.md` — curated DJ vibes and all 13 verified instant-play Strudel presets with full code.
+- `references/genres.md`: 10 real-engine-verified algorave blueprints (Techno, Acid 303, House, Jungle, Garage, Dub, IDM, Lo-Fi, Arcade, Deep Focus/Ambient).
+- `references/vocabulary.md`: verified drum machines, bare drums, Dirt-Samples, synths, ZZFX, effects, signals, transforms, and AST/event budgets.
+- `references/composition.md`: 8-bar macro-form, zero-fatigue mix hygiene (`.hpf`, `.lpf`, `.roomlp`), Brain.fm-grade focus psychoacoustics (`tremolosync`), micro-humanization, and analog synthesis.
+- `references/transitions.md`: live set arcs, Camelot-style harmonic continuity, 2-step DJ EQ-swap transitions, and real-time steering.
+- `references/presets.md`: curated DJ vibes and all 13 verified instant-play Strudel presets with full code.
 
 ## Live DJ Loop
 
@@ -37,11 +37,12 @@ Control the native Algorave Strudel studio (`@strudel/core` + `superdough`, GTK 
 4. Pace in real time with `algorave sleep --bars 16 --note "Letting groove lock in"` (`24–32` bars for hypnotic sections). On return inspect `wokenBy`:
    - `"stopped"` -> end cleanly; `"user_steer"` -> honor `userMessage` while preserving untouched layers.
    - `state.manualEditSinceLastTool == true` -> evolve from `state.activeCode` instead of overwriting.
-   - Otherwise mutate **1–2 layers** at locked BPM with `--transition blend` (`handoff` for BPM/genre change), then `sleep` again across an arc.
+   - Otherwise lock BPM & key and mutate **1–2 layers** with `--transition blend` (for chapter swaps, blend in high-passed `.hpf(280)` incoming hooks first, then swap low-end on the downbeat; use `handoff` for BPM/genre changes), then `sleep` again across an arc.
 
-## Strudel Hard Rules
+## Strudel Hard Rules & Mix Hygiene
 
 - **One pure expression**: omit `const`/`let`/`var`, semicolons, `setcpm()`, `samples()`, `$:` labels (use `stack(...)`), and `.play()`/`.hush()`.
 - **Tempo**: end outer `stack(...)` with `.cpm(bpm/4)` (or `/3` for 3/4).
-- **Verified palette**: synths (`sine`, `triangle`, `sawtooth`, `square`, `supersaw`, `zzfx`, `z_square`, `z_triangle`, `z_sawtooth`, `piano`), banks (`RolandTR909`, `RolandTR808`, `RolandTR707`, `RolandTR727`, `LinnDrum`, `EmuSP12`), Dirt-Samples (`breaks165`, `jungbass`, `bass1`, `bass3`, `jvbass`, `pluck`, `pad`, `gtr`, `sax`, `metal`, `perc`, `crackle`).
+- **Zero-fatigue sound**: write 4–8 bar contours with bar-4/bar-8 turnarounds, keep <= 3 orbits (`roomsize <= 4`), high-pass non-bass layers (`.hpf(200..350)`), tame digital highs (`.lpf`), darken reverbs (`.roomlp(2000).roomfade(2)`), and humanize timing/pitch/velocity (`.swingBy`, `.late`, `.add(note(perlin...))`).
+- **Verified palette**: synths (`sine`, `triangle`, `sawtooth`, `square`, `pulse`, `supersaw`, `sbd`, `z_square`, `z_triangle`, `z_sawtooth`, `piano`), banks (`RolandTR909`, `RolandTR808`, `RolandTR707`, `RolandTR727`, `LinnDrum`, `EmuSP12`), Dirt-Samples (`breaks165`, `jungbass`, `bass1`, `bass3`, `jvbass`, `pluck`, `pad`, `gtr`, `sax`, `metal`, `perc`, `crackle`, `birds`, `birds3`).
 - **Self-repair**: on rejection from `validate`/`play`, follow the exact error + `"did you mean ...?"` hint and retry.
