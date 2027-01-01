@@ -104,7 +104,7 @@ export function createMasterBus(context: AudioContext, initialGain = 0.9): Maste
   };
 }
 
-function clampMasterGain(gain: number): number {
+export function clampMasterGain(gain: number): number {
   if (!Number.isFinite(gain)) return 0.9;
   return Math.min(1.2, Math.max(0, gain));
 }

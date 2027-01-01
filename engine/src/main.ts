@@ -42,7 +42,7 @@ import {
 } from "./transitions";
 import { createSpectrumSampler } from "./spectrum-levels";
 import { AmbientMixer, type AmbientLevels } from "./ambient-layers";
-import { createMasterBus, type MasterBus } from "./master-bus";
+import { clampMasterGain, createMasterBus, type MasterBus } from "./master-bus";
 import { loadPinnedSamples } from "./pinned-samples";
 
 declare global {
@@ -627,7 +627,7 @@ export class AlgoraveEngine {
   }
 
   setMasterGain(gain: number): void {
-    const clamped = Math.min(1.2, Math.max(0, gain));
+    const clamped = clampMasterGain(gain);
     this.masterGain = clamped;
     if (this.masterBus) {
       this.masterBus.setGain(clamped);
