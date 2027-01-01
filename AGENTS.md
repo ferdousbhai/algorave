@@ -50,7 +50,7 @@ bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
 
 ## Releasing
 
-`bin/release X.Y.Z` does all of it: bumps the version, runs `bin/check`, tags, waits for `release.yml`, signs the packages with the maintainer's key and publishes. `omarchy update` then brings it. If it stops, run the same command again. When `install.sh` changed, first move the version and SHA-256 in `README.md` to the release that will carry it (`bin/check-install-command` says so).
+`bin/release X.Y.Z` does all of it: bumps the version and the README's install commands, runs `bin/check`, tags, waits for `release.yml`, signs the packages with the maintainer's key and publishes. `omarchy update` then brings it. If it stops, run the same command again.
 
 ## Invariants
 

@@ -19,6 +19,13 @@ import {
 import { loadPinnedSamples } from "./pinned-samples";
 import { AlgoraveEngine } from "./main";
 import { AMBIENT_TEARDOWN_DELAY_MS, AmbientMixer } from "./ambient-layers";
+import {
+  buildSoftClipCurve,
+  createMasterBus,
+  MASTER_BUS_CEILING,
+  MASTER_BUS_MAKEUP_GAIN,
+  MASTER_BUS_MAX_INPUT,
+} from "./master-bus";
 
 const ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -645,5 +652,115 @@ describe("AmbientMixer DSP teardown", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("MasterBus zero-dependency mastering chain", () => {
+  it("generates an odd-length symmetric unity-at-zero soft-clip curve bounded below ceiling", () => {
+    const curve = buildSoftClipCurve(4097, MASTER_BUS_CEILING, MASTER_BUS_MAX_INPUT);
+    expect(curve.length).toBe(4097);
+    const mid = (curve.length - 1) / 2;
+    expect(curve[mid]).toBe(0);
+
+    // Exact odd symmetry & strict monotonicity.
+    for (let i = 0; i < mid; i++) {
+      expect(curve[curve.length - 1 - i]).toBeCloseTo(-curve[i]!, 6);
+      expect(curve[i + 1]!).toBeGreaterThan(curve[i]!);
+    }
+
+    // Unity slope near 0 keeps quiet passages uncolored.
+    const dx = (1 / mid) * MASTER_BUS_MAX_INPUT;
+    const slopeAtZero = (curve[mid + 1]! - curve[mid - 1]!) / (2 * dx);
+    expect(slopeAtZero).toBeCloseTo(1.0, 3);
+
+    // Hard peak ceiling stays strictly below MASTER_BUS_CEILING even at +6 dBFS input.
+    expect(Math.abs(curve[0]!)).toBeLessThan(MASTER_BUS_CEILING);
+    expect(Math.abs(curve[curve.length - 1]!)).toBeLessThan(MASTER_BUS_CEILING);
+    expect(curve[curve.length - 1]!).toBeGreaterThan(0.9);
+  });
+
+  it("wires EQ -> glue compressor -> pre-scaled soft limiter -> output gain and cleans up", () => {
+    const connections: Array<[string, string]> = [];
+    let disconnects = 0;
+    const makeParam = () => ({ value: 0, setTargetAtTime: vi.fn() });
+    const makeNode = (label: string, extra: Record<string, unknown> = {}) => {
+      const node = {
+        label,
+        connect(dest: { label?: string }) {
+          connections.push([label, dest.label ?? "unknown"]);
+          return dest;
+        },
+        disconnect() {
+          disconnects++;
+        },
+        ...extra,
+      };
+      return node;
+    };
+
+    let biquadIdx = 0;
+    let gainIdx = 0;
+    const biquads: Array<Record<string, unknown>> = [];
+    const gains: Array<{ gain: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> } }> = [];
+    let compNode: Record<string, unknown> | null = null;
+    let shaperNode: Record<string, unknown> | null = null;
+
+    const ctx = {
+      state: "running",
+      currentTime: 1.5,
+      createBiquadFilter() {
+        const n = makeNode(`biquad_${biquadIdx++}`, {
+          type: "lowpass",
+          frequency: makeParam(),
+          Q: makeParam(),
+          gain: makeParam(),
+        });
+        biquads.push(n);
+        return n;
+      },
+      createDynamicsCompressor() {
+        compNode = makeNode("compressor", {
+          threshold: makeParam(),
+          knee: makeParam(),
+          ratio: makeParam(),
+          attack: makeParam(),
+          release: makeParam(),
+        });
+        return compNode;
+      },
+      createWaveShaper() {
+        shaperNode = makeNode("shaper", { curve: null, oversample: "none" });
+        return shaperNode;
+      },
+      createGain() {
+        const n = makeNode(`gain_${gainIdx++}`, { gain: makeParam() });
+        gains.push(n as unknown as { gain: { value: number; setTargetAtTime: ReturnType<typeof vi.fn> } });
+        return n;
+      },
+    } as unknown as AudioContext;
+
+    const bus = createMasterBus(ctx, 0.85);
+    expect(connections).toEqual([
+      ["biquad_0", "biquad_1"],
+      ["biquad_1", "biquad_2"],
+      ["biquad_2", "compressor"],
+      ["compressor", "gain_0"],
+      ["gain_0", "shaper"],
+      ["shaper", "gain_1"],
+    ]);
+    expect(biquads.map((b) => b.type)).toEqual(["highpass", "lowshelf", "highshelf"]);
+    expect(gains[0]!.gain.value).toBeCloseTo(MASTER_BUS_MAKEUP_GAIN / MASTER_BUS_MAX_INPUT, 6);
+    expect(gains[1]!.gain.value).toBe(0.85);
+    expect((shaperNode as unknown as { oversample: string }).oversample).toBe("2x");
+    expect((shaperNode as unknown as { curve: Float32Array }).curve.length).toBe(4097);
+
+    // Master gain clamps cleanly and glides smoothly.
+    bus.setGain(2.5);
+    expect(gains[1]!.gain.setTargetAtTime).toHaveBeenCalledWith(1.2, 1.5, 0.05);
+    bus.setGain(-0.4);
+    expect(gains[1]!.gain.setTargetAtTime).toHaveBeenCalledWith(0, 1.5, 0.05);
+
+    bus.disconnect();
+    expect(disconnects).toBe(7);
   });
 });

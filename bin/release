@@ -16,11 +16,11 @@ if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
   [[ $(git branch --show-current) == main ]] || { echo 'Release from main.' >&2; exit 1; }
   [[ -z $(git status --porcelain) ]] || { echo 'Commit your changes first.' >&2; exit 1; }
   git merge-base --is-ancestor origin/main HEAD || { echo 'Pull origin/main first.' >&2; exit 1; }
-  bin/check-install-command "$version"
   sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
   sed -i "0,/\"version\": .*/s//\"version\": \"$version\",/" engine/package.json
   cargo update --workspace --offline
-  bin/check
+  bin/check-install-command --release "$version"
+  bin/check || { git checkout -q -- .; echo 'The checks failed; nothing was released.' >&2; exit 1; }
   git commit -qam "Release $tag"
   git tag -a "$tag" -m "Algorave $version"
 fi

@@ -42,6 +42,7 @@ import {
 } from "./transitions";
 import { createSpectrumSampler } from "./spectrum-levels";
 import { AmbientMixer, type AmbientLevels } from "./ambient-layers";
+import { createMasterBus, type MasterBus } from "./master-bus";
 import { loadPinnedSamples } from "./pinned-samples";
 
 declare global {
@@ -129,6 +130,7 @@ export class AlgoraveEngine {
   private mediaAudio: HTMLAudioElement | null = null;
   private repl: StrudelRepl | null = null;
   private safeScope: SafeStrudelScope | null = null;
+  private masterBus: MasterBus | null = null;
   private analyser: AnalyserNode | null = null;
   private activePattern: StrudelPattern | null = null;
   private activeCode = "";
@@ -264,7 +266,7 @@ export class AlgoraveEngine {
 
       try {
         const controller = getSuperdoughAudioController();
-        controller.output.destinationGain.gain.value = this.masterGain;
+        let sink: AudioNode = ctx.destination;
         // WebKitGTK + PipeWire DSP sinks can report destination.maxChannelCount === 0,
         // causing AudioDestinationGStreamer to emit silence; route through a
         // MediaStreamAudioDestinationNode -> <audio> element instead so GStreamer's
@@ -275,12 +277,7 @@ export class AlgoraveEngine {
           typeof document !== "undefined"
         ) {
           const mediaDest = ctx.createMediaStreamDestination();
-          try {
-            controller.output.destinationGain.disconnect(ctx.destination);
-          } catch {
-            // Already disconnected.
-          }
-          controller.output.destinationGain.connect(mediaDest);
+          sink = mediaDest;
           const audioEl = document.createElement("audio");
           audioEl.autoplay = true;
           audioEl.srcObject = mediaDest.stream;
@@ -288,13 +285,40 @@ export class AlgoraveEngine {
           this.mediaDest = mediaDest;
           this.mediaAudio = audioEl;
         }
+
+        let tapNode: AudioNode = controller.output.destinationGain;
+        try {
+          const masterBus = createMasterBus(ctx, this.masterGain);
+          try {
+            controller.output.destinationGain.disconnect(ctx.destination);
+          } catch {
+            // Already disconnected.
+          }
+          controller.output.destinationGain.gain.value = 1;
+          controller.output.destinationGain.connect(masterBus.input);
+          masterBus.output.connect(sink);
+          this.masterBus = masterBus;
+          tapNode = masterBus.output;
+        } catch (busErr) {
+          console.warn("[Algorave] Master bus unavailable; using direct output:", busErr);
+          controller.output.destinationGain.gain.value = this.masterGain;
+          if (sink !== ctx.destination) {
+            try {
+              controller.output.destinationGain.disconnect(ctx.destination);
+            } catch {
+              // Already disconnected.
+            }
+            controller.output.destinationGain.connect(sink);
+          }
+        }
+
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 2048;
         analyser.smoothingTimeConstant = 0.72;
-        controller.output.destinationGain.connect(analyser);
+        tapNode.connect(analyser);
         this.analyser = analyser;
       } catch (err) {
-        console.warn("[Algorave] Analyser tap unavailable:", err);
+        console.warn("[Algorave] Output routing setup unavailable:", err);
       }
 
       this.repl = repl;
@@ -605,6 +629,10 @@ export class AlgoraveEngine {
   setMasterGain(gain: number): void {
     const clamped = Math.min(1.2, Math.max(0, gain));
     this.masterGain = clamped;
+    if (this.masterBus) {
+      this.masterBus.setGain(clamped);
+      return;
+    }
     try {
       const dest = getSuperdoughAudioController().output.destinationGain;
       if (this.audioCtx) {
@@ -714,6 +742,8 @@ export class AlgoraveEngine {
       }
       this.mediaAudio = null;
     }
+    this.masterBus?.disconnect();
+    this.masterBus = null;
     this.mediaDest = null;
     this.analyser = null;
     if (this.audioCtx && this.audioCtx.state !== "closed") {
