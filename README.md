@@ -9,13 +9,19 @@ Native live-coding music studio for [Omarchy](https://omarchy.org) / Arch Linux 
 On Omarchy / Arch Linux:
 
 ```sh
-curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash
+sudo bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/algorave/releases/download/v0.4.1/install.sh &&
+  echo "6df42ff5543f0152b4625088b25652bc782e20f555bcfc2cceb5be44de454ca1  $f" | sha256sum -c && bash "$f"'
 ```
+
+This adds Algorave's signed package repository, so `omarchy update` brings later versions.
 
 On Apple Silicon macOS (macOS 15+):
 
 ```sh
-curl -fsSL https://ferdousbhai.com/algorave/install.sh | bash
+bash -c 'f=$(mktemp) && trap "rm -f $f" EXIT &&
+  curl -fsSLo "$f" https://github.com/ferdousbhai/algorave/releases/download/v0.4.1/install.sh &&
+  echo "6df42ff5543f0152b4625088b25652bc782e20f555bcfc2cceb5be44de454ca1  $f" | shasum -a 256 -c && bash "$f"'
 ```
 
 Or via Homebrew Cask (stamped per release):
@@ -25,7 +31,7 @@ curl -fsSLO https://github.com/ferdousbhai/algorave/releases/latest/download/alg
 brew install --cask ./algorave.rb
 ```
 
-Pass `--with-skill` (or run `algorave skill install`) to register the optional coding-agent skill for Antigravity, Claude Code, Codex, and Ghost.
+Run `algorave skill install` to register the optional coding-agent skill for Antigravity, Claude Code, Codex, and Ghost.
 
 ## What It Does
 

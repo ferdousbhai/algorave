@@ -1,24 +1,18 @@
 name: Release
 
+# Builds, tests and drafts the release. bin/release, run on the maintainer's machine, signs the
+# packages and publishes it; the signing key never leaves there.
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to build and attach to (e.g. v0.4.0)"
-        required: true
+  workflow_dispatch: # builds and tests the packages without drafting a release
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   macos:
@@ -27,14 +21,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
         run: |
           ver="${TAG#v}"
           pkg_ver="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
@@ -47,7 +40,7 @@ jobs:
         run: |
           cargo build --release --locked
           (cd packages/mac && swift test && swift build -c release)
-          bash packages/mac/scripts/bundle-app.sh --version "${TAG#v}" --out-dir dist/macos
+          bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
           for bin in \
             dist/macos/Algorave.app/Contents/MacOS/AlgoraveApp \
             dist/macos/Algorave.app/Contents/Helpers/algorave; do
@@ -64,61 +57,68 @@ jobs:
           path: dist/macos/algorave-macos-arm64.tar.gz
           if-no-files-found: error
 
-  linux-x86_64:
-    name: Linux x86_64 (Arch/Omarchy)
-    runs-on: ubuntu-latest
-    container: archlinux:latest
+  linux:
+    name: Package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    # To attest where the packages were built, which bin/release checks before it signs.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - name: Install Arch dependencies
-        run: |
-          sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
-          pacman -Syu --noconfirm --needed git curl base-devel rust pkgconf gtk4 webkitgtk-6.0
-
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
 
-      - name: Build and package Linux x86_64 archive
+      - name: Make the Arch image
         run: |
-          git config --global --add safe.directory "$PWD"
-          ver="${TAG#v}"
-          cargo build --release --locked
-          stage="dist/algorave-${ver}-x86_64"
-          mkdir -p "$stage"
-          install -Dm755 target/release/algorave "$stage/algorave"
-          install -Dm644 packaging/algorave.desktop "$stage/algorave.desktop"
-          install -Dm644 packaging/algorave.svg "$stage/algorave.svg"
-          install -Dm644 LICENSE "$stage/LICENSE"
-          install -Dm644 THIRD_PARTY_NOTICES.md "$stage/THIRD_PARTY_NOTICES.md"
-          tar -C dist -czf "dist/algorave-${ver}-x86_64.tar.gz" "algorave-${ver}-x86_64"
+          if [[ ${{ matrix.arch }} == aarch64 ]]; then bin/arch-arm-image arch:ci
+          else docker pull archlinux:base-devel && docker tag archlinux:base-devel arch:ci; fi
+
+      - name: Build and test the package
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" arch:ci bash /source/packaging/build-package
+
+      - name: Install, take over and update in a clean system
+        run: docker run --rm -v "$PWD:/source:ro" arch:ci bash /source/packaging/test-install /source/dist
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*.pkg.tar.zst
 
       - uses: actions/upload-artifact@v4
         with:
-          name: algorave-linux-x86_64
-          path: dist/algorave-*-x86_64.tar.gz
+          name: algorave-${{ matrix.arch }}
+          path: dist/*.pkg.tar.zst
           if-no-files-found: error
 
-  publish:
-    needs: [macos, linux-x86_64]
+  draft:
+    name: Draft GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [macos, linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
 
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Package source tarball, render Homebrew Cask, and generate SHA256SUMS
+      - name: Render Homebrew Cask and generate SHA256SUMS
         run: |
           ver="${TAG#v}"
-          git archive --format=tar.gz --prefix="algorave-${ver}/" -o "dist/algorave-${ver}-src.tar.gz" HEAD
           cp install.sh dist/install.sh
           chmod 0755 dist/install.sh
 
@@ -139,35 +139,13 @@ jobs:
 
           (
             cd dist
-            sha256sum \
-              "algorave-${ver}-x86_64.tar.gz" \
-              "algorave-${ver}-src.tar.gz" \
-              "algorave-macos-arm64.tar.gz" \
-              algorave.rb \
-              install.sh > SHA256SUMS
+            sha256sum algorave-macos-arm64.tar.gz algorave.rb install.sh > SHA256SUMS
             cat SHA256SUMS
-            sha256sum -c SHA256SUMS
           )
 
-      - name: Attach assets to GitHub Release
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/*.tar.gz \
-              dist/algorave.rb \
-              dist/install.sh \
-              dist/SHA256SUMS \
-              --clobber \
-              --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" \
-              dist/*.tar.gz \
-              dist/algorave.rb \
-              dist/install.sh \
-              dist/SHA256SUMS \
-              --title "Algorave $TAG" \
-              --generate-notes \
-              --repo "$GITHUB_REPOSITORY"
-          fi
+          gh release create "$TAG" dist/* --draft --verify-tag \
+            --title "Algorave $TAG" --generate-notes

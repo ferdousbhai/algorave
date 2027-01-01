@@ -24,8 +24,8 @@ Cross-platform live-coding algorave studio for Omarchy/Arch Linux and Apple Sili
 | `src/store.rs` | Atomic JSON persistence for saved patterns (`library.json`) and studio settings (`session.json`), shared with `Algorave.app`. |
 | `src/ui/` | Linux-only (`#[cfg(target_os = "linux")]`) native GTK 4 + `omui` studio (`mod.rs`), Cairo FFT/waveform visualizer (`visualizer.rs`), and syntax/beat-highlighted Strudel editor (`editor.rs`). |
 | `packages/mac/` | Native Apple Silicon SwiftUI + AppKit `Algorave.app` (`0` third-party Swift deps): `AlgoraveCore` (exact Unix socket protocol, loopback `127.0.0.1:0` asset/sample server, presets, store, sleep coordinator), `AlgoraveApp` (native Canvas visualizer, AppKit NSTextView Strudel editor, hidden WKWebView Strudel engine, DJ console), `AlgoraveMacTests`, and `scripts/bundle-app.sh`. |
-| `packaging/` | Arch `PKGBUILD`, `.desktop` entry, SVG icon, and `homebrew/algorave.rb` Homebrew Cask. |
-| `.github/workflows/` | `ci.yml` (Linux Arch container full `bin/check` + Apple Silicon `macos-15` Rust/Vitest/Swift/bundle verification) and `release.yml` (tag builds). |
+| `packaging/` | Arch `PKGBUILD`, its container build (`build-package`), signed repositories (`build-repo`), installer test (`test-install`), `.desktop` entry, SVG icon, and `homebrew/algorave.rb` Homebrew Cask. |
+| `.github/workflows/` | `ci.yml` (Linux Arch container full `bin/check` + Apple Silicon `macos-15` Rust/Vitest/Swift/bundle verification) `release.yml` (a tag builds, tests and drafts the packages and `Algorave.app`), and `verify-release.yml` (installs each published release on both architectures). |
 
 ## Verification
 
@@ -47,6 +47,10 @@ cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings &&
 (cd packages/mac && swift build && swift test && swift build -c release)
 bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
 ```
+
+## Releasing
+
+`bin/release X.Y.Z` does all of it: bumps the version, runs `bin/check`, tags, waits for `release.yml`, signs the packages with the maintainer's key and publishes. `omarchy update` then brings it. If it stops, run the same command again. When `install.sh` changed, first move the version and SHA-256 in `README.md` to the release that will carry it (`bin/check-install-command` says so).
 
 ## Invariants
 

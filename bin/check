@@ -4,6 +4,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+echo "==> Install command & packaging scripts"
+bin/check-install-command
+for script in install.sh bin/release bin/arch-arm-image packaging/{PKGBUILD,build-package,build-repo,prepare-container,test-install}; do
+  bash -n "$script"
+done
+
 echo "==> 1/5 Cargo.lock external-crate budget"
 python3 - <<'PY'
 import sys, tomllib

@@ -43,6 +43,8 @@ jobs:
             nodejs pnpm python ruby adwaita-fonts
 
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # bin/check-install-command reads the released install.sh
 
       - name: Configure git safe.directory
         run: git config --global --add safe.directory "$PWD"
@@ -68,7 +70,6 @@ jobs:
 
       - name: Validate packaging scripts and Homebrew Cask
         run: |
-          bash -n install.sh
           bash -n packages/mac/scripts/bundle-app.sh
           ruby -c packaging/homebrew/algorave.rb
 

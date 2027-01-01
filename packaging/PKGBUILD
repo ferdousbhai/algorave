@@ -1,40 +1,39 @@
+# Maintainer: Ferdous Bhai <23114244+ferdousbhai@users.noreply.github.com>
+# Built from the committed source, natively on each architecture (packaging/build-package).
 pkgname=algorave
-pkgver=0.4.0
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$_root/Cargo.toml" | head -1)
 pkgrel=1
-pkgdesc="Native Omarchy live-coding algorave studio with Strudel Web Audio and a continuous local AI DJ"
+pkgdesc='Native Omarchy live-coding algorave studio with Strudel Web Audio and a continuous local AI DJ'
 arch=('x86_64' 'aarch64')
-url="https://github.com/ferdousbhai/algorave"
+url='https://github.com/ferdousbhai/algorave'
 license=('MIT' 'AGPL-3.0-or-later')
-depends=('curl' 'gtk4' 'webkitgtk-6.0')
-makedepends=('cargo' 'glib2')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+depends=('cairo' 'curl' 'glib2' 'glibc' 'graphene' 'gtk4' 'hicolor-icon-theme' 'libgcc' 'libsoup3' 'pango' 'webkitgtk-6.0')
+makedepends=('cargo' 'git' 'pkgconf')
+options=('!debug' '!lto')
 
 prepare() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
+  rm -rf "$srcdir/algorave"
+  mkdir "$srcdir/algorave"
+  git -C "$_root" archive HEAD | tar -x -C "$srcdir/algorave"
+  cd "$srcdir/algorave"
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo build --frozen --release
+  cd "$srcdir/algorave"
+  cargo build --frozen --release --target-dir target
 }
 
 check() {
-  cd "$pkgname-$pkgver"
-  export RUSTUP_TOOLCHAIN=stable
-  export CARGO_TARGET_DIR=target
-  cargo test --frozen
+  cd "$srcdir/algorave"
+  cargo test --frozen --release --target-dir target
 }
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "$srcdir/algorave"
   install -Dm755 target/release/algorave "$pkgdir/usr/bin/algorave"
   install -Dm644 packaging/algorave.desktop "$pkgdir/usr/share/applications/algorave.desktop"
   install -Dm644 packaging/algorave.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/algorave.svg"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 THIRD_PARTY_NOTICES.md "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE THIRD_PARTY_NOTICES.md
 }
